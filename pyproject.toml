@@ -20,7 +20,6 @@ dependencies = [
     "pkbar",
     "requests",
     "scikit-learn",
-    "sentencepiece>=0.2.0",
     "skia-python",
     "tdqm",
     "tensorboard",
