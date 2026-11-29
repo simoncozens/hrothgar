@@ -44,14 +44,29 @@ from denoising_diffusion_pytorch.classifier_free_guidance import (
     unnormalize_to_zero_to_one,
 )
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
-from hrothgar.diffusion.config import FontIdDiffusionConfig
+from hrothgar.diffusion.config import GEOMETRY_SNR_GAMMA, FontIdDiffusionConfig
 from hrothgar.render import (
     DESCENDER_SNAP_EPSILON,
     GEOMETRY_NAMES,
     GEOMETRY_SPEC,
 )
 from hrothgar.utils import SaveLoadModel
+
+
+# Gradient checkpointing recomputes each block's activations during backward
+# instead of storing them, cutting the UNet's activation memory ~3x at ~20-30%
+# extra compute.  This is what lets batch sizes above ~32 fit in GPU memory for
+# a dim=128, 4-level UNet.
+GRADIENT_CHECKPOINTING = True
+
+
+def _checkpoint(fn, *args):
+    """Run ``fn(*args)`` under non-reentrant gradient checkpointing."""
+    if GRADIENT_CHECKPOINTING:
+        return checkpoint(fn, *args, use_reentrant=False)
+    return fn(*args)
 
 
 def _apply_activation(raw: torch.Tensor, activation: str) -> torch.Tensor:
@@ -306,6 +321,7 @@ class FontIdConditionalUnet(nn.Module):
         font_meta: torch.Tensor,
         glyph: torch.Tensor,
         gt_geometry: torch.Tensor,
+        weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per-label variance-normalised MSE in em units.
 
@@ -314,10 +330,17 @@ class FontIdConditionalUnet(nn.Module):
         tiny label like descender depth is optimised as eagerly as scale_x /
         advance.  The prediction is *un*snapped here so the model trains on the
         continuous target (snapping is an inference-only post-process).
+
+        ``weight`` optionally downweights noisy samples (``(B,)`` in ``[0, 1]``);
+        the trainer passes an SNR-based weight so high-noise ``x0_pred`` steps do
+        not corrupt the geometry head's gradient.
         """
         pred = self.predict_geometry(codepoint, font_meta, glyph, snap=False)
         se = (pred - gt_geometry) ** 2  # (B, 5)
-        return (se / self.geometry_std.square()).mean()
+        per_sample = (se / self.geometry_std.square()).mean(dim=1)  # (B,)
+        if weight is not None:
+            return (per_sample * weight).mean()
+        return per_sample.mean()
 
     def forward(
         self,
@@ -340,27 +363,27 @@ class FontIdConditionalUnet(nn.Module):
 
         h = []
         for block1, block2, attn, downsample in self.downs:
-            x = block1(x, time_emb=t, class_emb=c)
+            x = _checkpoint(block1, x, t, c)
             h.append(x)
-            x = block2(x, time_emb=t, class_emb=c)
-            x = attn(x)
+            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
 
-        x = self.mid_block1(x, time_emb=t, class_emb=c)
-        x = self.mid_attn(x)
-        x = self.mid_block2(x, time_emb=t, class_emb=c)
+        x = _checkpoint(self.mid_block1, x, t, c)
+        x = _checkpoint(self.mid_attn, x)
+        x = _checkpoint(self.mid_block2, x, t, c)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
-            x = block1(x, time_emb=t, class_emb=c)
+            x = _checkpoint(block1, x, t, c)
             x = torch.cat((x, h.pop()), dim=1)
-            x = block2(x, time_emb=t, class_emb=c)
-            x = attn(x)
+            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(attn, x)
             x = upsample(x)
 
         x = torch.cat((x, r), dim=1)
-        x = self.final_res_block(x, time_emb=t, class_emb=c)
+        x = _checkpoint(self.final_res_block, x, t, c)
         return self.final_conv(x)
 
 
@@ -380,6 +403,7 @@ class FontIdDiffusion(nn.Module):
         min_snr_gamma: float = 5.0,
         cond_drop_prob: float = 0.0,
         cond_scale: float = 1.0,
+        rescaled_phi: float = 0.7,
     ) -> None:
         super().__init__()
         assert model.channels == model.out_dim
@@ -390,6 +414,7 @@ class FontIdDiffusion(nn.Module):
         self.min_snr_gamma = min_snr_gamma
         self.cond_drop_prob = cond_drop_prob
         self.cond_scale = cond_scale
+        self.rescaled_phi = rescaled_phi
 
         if beta_schedule == "linear":
             betas = linear_beta_schedule(timesteps)
@@ -437,6 +462,19 @@ class FontIdDiffusion(nn.Module):
             extract(self.sqrt_recip_alphas_cumprod, t, x_t.shape) * x_t
             - extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
         )
+
+    def geometry_weight(self, t: torch.Tensor) -> torch.Tensor:
+        """SNR-based weight for the x0-space geometry loss, ``(B,)`` in ``[0, 1]``.
+
+        The geometry head trains on the denoiser's own ``x0_pred``, which is only
+        a meaningful reconstruction at low noise levels; at high ``t`` it is a
+        noisy blur (the ``sqrt(1/alpha_cumprod - 1)`` amplification).  Weighting
+        by ``min(SNR, gamma) / gamma`` concentrates the geometry gradient on the
+        steps where ``x0_pred`` is actually legible.
+        """
+        snr = self.alphas_cumprod[t] / (1.0 - self.alphas_cumprod[t])
+        gamma = self.min_snr_gamma if (self.min_snr_gamma or 0) > 0 else GEOMETRY_SNR_GAMMA
+        return snr.clamp(max=gamma) / gamma
 
     def p_losses(self, x_start, t, codepoint, font_meta, noise=None):
         """Return just the diffusion loss (convenience over :meth:`p_losses_with_x0`)."""
@@ -493,7 +531,7 @@ class FontIdDiffusion(nn.Module):
             weight = snr.clamp(max=self.min_snr_gamma) / snr
             loss = (loss * weight).mean()
 
-        return loss, unnormalize_to_zero_to_one(x0_pred).clamp(0.0, 1.0)
+        return loss, unnormalize_to_zero_to_one(x0_pred).clamp(0.0, 1.0), t
 
     def forward(self, img, codepoint, font_meta, times=None):
         return self.forward_with_x0(img, codepoint, font_meta, times)[0]
@@ -543,7 +581,17 @@ class FontIdDiffusion(nn.Module):
                     x_self_cond=x_start,
                     cond_drop=torch.ones(b, dtype=torch.bool, device=device),
                 )
-                pred_noise = uncond + self.cond_scale * (pred_noise - uncond)
+                cond = pred_noise
+                scaled = uncond + self.cond_scale * (cond - uncond)
+                if self.rescaled_phi and self.rescaled_phi > 0:
+                    std = lambda t: torch.std(
+                        t, dim=tuple(range(1, t.ndim)), keepdim=True
+                    )
+                    rescaled = scaled * (std(cond) / std(scaled))
+                    scaled = rescaled * self.rescaled_phi + scaled * (
+                        1.0 - self.rescaled_phi
+                    )
+                pred_noise = scaled
             x_start = self.predict_start_from_noise(img, time_cond, pred_noise)
             x_start = x_start.clamp(-1.0, 1.0)
 
@@ -598,6 +646,7 @@ class FontIdDiffusionModel(SaveLoadModel):
             min_snr_gamma=config.min_snr_gamma,
             cond_drop_prob=config.cond_drop_prob,
             cond_scale=config.cond_scale,
+            rescaled_phi=config.rescaled_phi,
         )
 
     def forward(
@@ -607,11 +656,12 @@ class FontIdDiffusionModel(SaveLoadModel):
 
     def forward_with_x0(
         self, img: torch.Tensor, codepoint: torch.Tensor, font_meta: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Return ``(diffusion_loss, predicted_x0)`` for one training batch.
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(diffusion_loss, predicted_x0, t)`` for one training batch.
 
         ``predicted_x0`` is the denoiser's own reconstruction (in ``[0, 1]``,
-        detached) and is the input the geometry head should train on.
+        detached) and is the input the geometry head should train on.  ``t`` is
+        the sampled timestep, used to SNR-weight the geometry loss.
         """
         return self.diffusion.forward_with_x0(img, codepoint, font_meta)
 
@@ -637,10 +687,11 @@ class FontIdDiffusionModel(SaveLoadModel):
         font_meta: torch.Tensor,
         glyph: torch.Tensor,
         gt_geometry: torch.Tensor,
+        weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per-value MSE in em units between predicted and target geometry labels."""
         return self.diffusion.model.geometry_loss(
-            codepoint, font_meta, glyph, gt_geometry
+            codepoint, font_meta, glyph, gt_geometry, weight=weight
         )
 
 

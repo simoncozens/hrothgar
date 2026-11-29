@@ -396,6 +396,77 @@ def centile_to_text(score: int) -> str:
         return "very"
 
 
+#: Tag weights behind :func:`compute_display_score`.  The backbone is
+#: /Theme/* (a text face has no theme tag at all) plus the *lively*
+#: /Expressive/* tags; the neutral emotions live in the negative table below.
+#:
+#: These are also reused *as a metric* by the blend game's candidate sampler
+#: (``scripts/similarity/build_proposal_rounds.py``), which turns them into a
+#: weighted tag cosine.  That is deliberate: the game exists to test whether
+#: "vibe" can carry a ranking, so its candidates must come from a fixed,
+#: hand-tuned notion of which tags carry display identity — not from the
+#: learned display combiner that the game is meant to validate.
+DISPLAY_TAGS_POSITIVE: dict[str, float] = {
+    # Theme tags.
+    "/Theme/Art Deco": 1.6,
+    "/Theme/Art Nouveau": 1.6,
+    "/Theme/Blackletter": 2.0,
+    "/Theme/Blobby": 2.0,
+    "/Theme/Brush": 1.2,
+    "/Theme/Distressed": 1.4,
+    "/Theme/Inline": 2.0,
+    "/Theme/Medieval": 1.6,
+    "/Theme/Pixel": 2.0,
+    "/Theme/Shaded": 1.6,
+    "/Theme/Stencil": 2.0,
+    "/Theme/Techno": 1.6,
+    "/Theme/Tuscan": 1.8,
+    "/Theme/Wacky": 2.0,
+    "/Theme/Woodtype": 1.8,
+    # Lively expressive tags.
+    "/Expressive/Active": 1.0,
+    "/Expressive/Artistic": 1.2,
+    "/Expressive/Awkward": 2.0,
+    "/Expressive/Childlike": 2.0,
+    "/Expressive/Cute": 1.5,
+    "/Expressive/Excited": 1.0,
+    "/Expressive/Fancy": 1.2,
+    "/Expressive/Futuristic": 1.4,
+    "/Expressive/Happy": 1.0,
+    "/Expressive/Innovative": 2.0,
+    "/Expressive/Loud": 1.5,
+    "/Expressive/Playful": 1.5,
+    "/Expressive/Rugged": 1.3,
+    "/Expressive/Vintage": 1.4,
+    # Informality.
+    "/Script/Informal": 1.2,
+    "/Script/Handwritten": 1.2,
+}
+
+#: Tags indicating text/body-oriented fonts (they reduce the display score).
+DISPLAY_TAGS_NEGATIVE: dict[str, float] = {
+    "/Purpose/Easy Reading": -2.2,
+    "/Purpose/Learn To Write": -0.8,
+    "/Expressive/Calm": -0.9,
+    "/Expressive/Competent": -1.2,
+    "/Expressive/Sincere": -0.9,
+    "/Expressive/Business": -1.7,
+    "/Sans/Humanist": -1.0,
+    "/Sans/Grotesque": -0.6,
+    "/Sans/Geometric": -0.6,
+    "/Sans/Superellipse": -0.3,
+    "/Serif/Old Style Garalde": -1.0,
+    "/Serif/Transitional": -0.9,
+    "/Serif/Humanist Venetian": -1.1,
+    "/Serif/Modern": -0.7,
+    "/Serif/Scotch": -0.7,
+    "/Script/Formal": -0.3,
+    "/Slab/Humanist": -0.2,
+    "/Slab/Clarendon": -0.2,
+    "/Slab/Geometric": -0.8,
+}
+
+
 def compute_display_score(tags: dict[str, float]) -> float:
     """Derive a display-ness score (0-100) from a font's tag composition.
 
@@ -409,68 +480,8 @@ def compute_display_score(tags: dict[str, float]) -> float:
     Returns:
         A composite display score in the range [0, 100].
     """
-    # Tags strongly indicating display characteristics.  The backbone is
-    # /Theme/* (a text face has no theme tag at all) plus the *lively*
-    # /Expressive/* tags; the neutral emotions live in the negative list below.
-    display_positive = {
-        # Theme tags.
-        "/Theme/Art Deco": 1.6,
-        "/Theme/Art Nouveau": 1.6,
-        "/Theme/Blackletter": 2.0,
-        "/Theme/Blobby": 2.0,
-        "/Theme/Brush": 1.2,
-        "/Theme/Distressed": 1.4,
-        "/Theme/Inline": 2.0,
-        "/Theme/Medieval": 1.6,
-        "/Theme/Pixel": 2.0,
-        "/Theme/Shaded": 1.6,
-        "/Theme/Stencil": 2.0,
-        "/Theme/Techno": 1.6,
-        "/Theme/Tuscan": 1.8,
-        "/Theme/Wacky": 2.0,
-        "/Theme/Woodtype": 1.8,
-        # Lively expressive tags.
-        "/Expressive/Active": 1.0,
-        "/Expressive/Artistic": 1.2,
-        "/Expressive/Awkward": 2.0,
-        "/Expressive/Childlike": 2.0,
-        "/Expressive/Cute": 1.5,
-        "/Expressive/Excited": 1.0,
-        "/Expressive/Fancy": 1.2,
-        "/Expressive/Futuristic": 1.4,
-        "/Expressive/Happy": 1.0,
-        "/Expressive/Innovative": 2.0,
-        "/Expressive/Loud": 1.5,
-        "/Expressive/Playful": 1.5,
-        "/Expressive/Rugged": 1.3,
-        "/Expressive/Vintage": 1.4,
-        # Informality
-        "/Script/Informal": 1.2,
-        "/Script/Handwritten": 1.2,
-    }
-
-    # Tags indicating text/body-oriented fonts (reduce display score).
-    display_negative = {
-        "/Purpose/Easy Reading": -2.2,
-        "/Purpose/Learn To Write": -0.8,
-        "/Expressive/Calm": -0.9,
-        "/Expressive/Competent": -1.2,
-        "/Expressive/Sincere": -0.9,
-        "/Expressive/Business": -1.7,
-        "/Sans/Humanist": -1.0,
-        "/Sans/Grotesque": -0.6,
-        "/Sans/Geometric": -0.6,
-        "/Sans/Superellipse": -0.3,
-        "/Serif/Old Style Garalde": -1.0,
-        "/Serif/Transitional": -0.9,
-        "/Serif/Humanist Venetian": -1.1,
-        "/Serif/Modern": -0.7,
-        "/Serif/Scotch": -0.7,
-        "/Script/Formal": -0.3,
-        "/Slab/Humanist": -0.2,
-        "/Slab/Clarendon": -0.2,
-        "/Slab/Geometric": -0.8,
-    }
+    display_positive = DISPLAY_TAGS_POSITIVE
+    display_negative = DISPLAY_TAGS_NEGATIVE
 
     # Compute direct weighted scores
     positive_score = 0.0

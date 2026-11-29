@@ -25,7 +25,14 @@ from hrothgar.diffusion.dataset_fontid import FontIdDatasetMaker
 from hrothgar.diffusion.fontid import build_fontid_model
 from hrothgar.render import GEOMETRY_NAMES, NORMALIZED, place_glyph, render
 from hrothgar.llamagen_lpips import LPIPS
-from hrothgar.utils import TrainingLoop, apply_cli_defaults, load_cli_defaults
+from hrothgar.utils import (
+    EMA,
+    EMA_DECAY,
+    TrainingLoop,
+    apply_cli_defaults,
+    load_cli_defaults,
+    optimizer_param_groups,
+)
 
 
 class FontIdTrainingLoop(TrainingLoop):
@@ -64,12 +71,14 @@ class FontIdTrainingLoop(TrainingLoop):
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
             learning_rate=train_args.learning_rate,
+            weight_decay=train_args.weight_decay,
             warmup_steps=train_args.warmup_steps,
             geometry_loss_weight=train_args.geometry_weight,
             geometry_std=maker.geometry_std,
             min_snr_gamma=train_args.min_snr_gamma,
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
+            rescaled_phi=train_args.rescaled_phi,
         )
         config.save_sidecar(
             train_args.model_path,
@@ -87,11 +96,14 @@ class FontIdTrainingLoop(TrainingLoop):
             f.write("\n")
 
         self.model = build_fontid_model(config).to(self.device)
+        self.ema = EMA(self.model, decay=EMA_DECAY)
         self.geometry_weight = train_args.geometry_weight
         self.base_lr = train_args.learning_rate
         self.warmup_steps = train_args.warmup_steps
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(), lr=train_args.learning_rate
+            optimizer_param_groups(self.model, train_args.weight_decay),
+            lr=train_args.learning_rate,
+            fused=(self.device.type == "cuda"),
         )
 
         # Mixed precision.  bf16 needs no loss scaling (same exponent range as
@@ -140,11 +152,12 @@ class FontIdTrainingLoop(TrainingLoop):
         geometry = batch["geometry"].to(self.device)
 
         with self._autocast_context():
-            diffusion_loss, x0_pred = self.model.forward_with_x0(
+            diffusion_loss, x0_pred, t = self.model.forward_with_x0(
                 images, codepoints, font_meta
             )
             geometry_loss = self.model.geometry_loss(
-                codepoints, font_meta, x0_pred, geometry
+                codepoints, font_meta, x0_pred, geometry,
+                weight=self.model.diffusion.geometry_weight(t),
             )
             loss = diffusion_loss + self.geometry_weight * geometry_loss
         return loss, {
@@ -161,6 +174,7 @@ class FontIdTrainingLoop(TrainingLoop):
         with torch.no_grad():
             l1s, lpipss, ssims = [], [], []
             geo_mses, geo_per_value = [], []
+            placed_lpipss = []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
                 codepoints = batch["codepoints"].to(self.device)
                 font_meta = batch["font_meta"].to(self.device)
@@ -168,8 +182,8 @@ class FontIdTrainingLoop(TrainingLoop):
                 geometry = batch["geometry"].to(self.device).float()
 
                 with self._autocast_context():
-                    recs = self.model.sample(codepoints, font_meta)
-                    pred_geometry = self.model.predict_geometry(
+                    recs = self.ema.model.sample(codepoints, font_meta)
+                    pred_geometry = self.ema.model.predict_geometry(
                         codepoints, font_meta, recs
                     )
                 # Metrics in fp32 (LPIPS/SSIM are precision-sensitive).
@@ -180,6 +194,9 @@ class FontIdTrainingLoop(TrainingLoop):
                 ssims.append(self.ssim(recs, gts))
                 geo_mses.append(F.mse_loss(pred_geometry, geometry))
                 geo_per_value.append(((pred_geometry - geometry) ** 2).mean(0))
+                placed_lpipss.append(
+                    self._placed_lpips(recs, gts, pred_geometry, geometry)
+                )
 
             l1 = torch.stack(l1s).mean()
             lpips = torch.stack(lpipss).mean()
@@ -199,10 +216,36 @@ class FontIdTrainingLoop(TrainingLoop):
             for name, value in zip(GEOMETRY_NAMES, per_value):
                 self.write_scalar(f"Validation/geometry_{name}", value)
 
-            self.checkpoint_if_best(lpips)
+            # Checkpoint on the *placed-back* glyph (shape + placement), not the
+            # crop-to-ink square: that is the artifact inference actually ships.
+            placed_lpips = torch.stack(placed_lpipss).mean()
+            self.write_scalar("Validation/LPIPS_placed", placed_lpips)
+            self.checkpoint_if_best(placed_lpips)
             self.visualize()
 
         self.model.train()
+
+    def _placed_lpips(self, recs, gts, pred_geometry, geometry) -> torch.Tensor:
+        """LPIPS between glyphs placed back on the baseline (pred vs GT geometry).
+
+        This measures the artifact inference actually ships: it penalises
+        scale/position/advance errors in addition to shape, unlike the crop-to-ink
+        NORMALIZED LPIPS which ignores placement entirely.
+        """
+        recs_np = recs.detach().cpu().numpy()[:, 0]
+        gts_np = gts.detach().cpu().numpy()[:, 0]
+        pred_geo = pred_geometry.detach().cpu().numpy()
+        gt_geo = geometry.detach().cpu().numpy()
+
+        pred_cells, gt_cells = [], []
+        for rec, gt, pg, gg in zip(recs_np, gts_np, pred_geo, gt_geo):
+            p_canvas, _, _, _ = place_glyph(rec, pg.tolist())
+            g_canvas, _, _, _ = place_glyph(gt, gg.tolist())
+            pred_cells.append(torch.from_numpy(p_canvas))
+            gt_cells.append(torch.from_numpy(g_canvas))
+        pred = torch.stack(pred_cells).unsqueeze(1).to(self.device)
+        gt = torch.stack(gt_cells).unsqueeze(1).to(self.device)
+        return self.lpips(pred, gt).mean()
 
     def visualize(self):
         batch = self.maker.random_val_batch(8)
@@ -214,8 +257,10 @@ class FontIdTrainingLoop(TrainingLoop):
         geometry = batch["geometry"][:n]  # (n, 5) GT geometry (CPU)
 
         with torch.no_grad(), self._autocast_context():
-            recs = self.model.sample(codepoints, font_meta)
-            pred_geometry = self.model.predict_geometry(codepoints, font_meta, recs)
+            recs = self.ema.model.sample(codepoints, font_meta)
+            pred_geometry = self.ema.model.predict_geometry(
+                codepoints, font_meta, recs
+            )
         recs = recs.float().clamp(0.0, 1.0)
         pred_geometry = pred_geometry.float()
 
@@ -429,6 +474,13 @@ if __name__ == "__main__":
     parser.add_argument("--target-steps", type=int, default=600_000)
     parser.add_argument("--learning-rate", type=float, default=3.24e-5)
     parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=0.0,
+        help="Weight decay applied to conv/linear weights only "
+        "(embeddings, biases and norms are excluded)",
+    )
+    parser.add_argument(
         "--warmup-steps",
         type=int,
         default=2000,
@@ -458,15 +510,21 @@ if __name__ == "__main__":
     parser.add_argument(
         "--cond-drop-prob",
         type=float,
-        default=0.0,
+        default=0.1,
         help="Classifier-free guidance: fraction of training samples whose "
         "conditioning is dropped (0 disables CFG)",
     )
     parser.add_argument(
         "--cond-scale",
         type=float,
-        default=1.0,
+        default=2.0,
         help="Classifier-free guidance scale at sampling (1.0 = no guidance)",
+    )
+    parser.add_argument(
+        "--rescaled-phi",
+        type=float,
+        default=0.7,
+        help="CFG rescaling interpolation (0 = no rescaling, 1 = full rescale)",
     )
     parser.add_argument(
         "--precision",

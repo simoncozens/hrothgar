@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import random
@@ -17,6 +18,7 @@ def torch_setup() -> torch.device:
     torch.manual_seed(1234)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(1234)
+        torch.backends.cudnn.benchmark = True
     if torch.backends.mps.is_available():
         device = torch.device("mps")
     else:
@@ -29,6 +31,35 @@ def torch_setup() -> torch.device:
 def progress_values(loss_info: dict[str, torch.Tensor]):
     """Convert scalar loss tensors to pkbar's expected ``[(name, value), ...]`` format."""
     return [(key, float(value.detach().cpu())) for key, value in loss_info.items()]
+
+
+def optimizer_param_groups(model, weight_decay: float):
+    """Split parameters into decay / no-decay groups for AdamW.
+
+    Weight decay is applied only to Conv2d/Linear *weights*.  Everything else —
+    embeddings, normalization scales (e.g. the vendored ``RMSNorm.g``), biases
+    and standalone parameters like ``null_cond`` — is excluded, because decaying
+    those biases them toward zero (a per-font embedding row shrinks on every
+    step, which is exactly wrong for identity vectors).
+    """
+    decay: list = []
+    no_decay: list = []
+    for module in model.modules():
+        if isinstance(module, (torch.nn.Conv2d, torch.nn.Linear)):
+            if module.weight is not None and module.weight.requires_grad:
+                decay.append(module.weight)
+            if module.bias is not None and module.bias.requires_grad:
+                no_decay.append(module.bias)
+        else:
+            for _, param in module.named_parameters(recurse=False):
+                if param.requires_grad:
+                    no_decay.append(param)
+    groups = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
 
 
 def git_short_sha() -> str | None:
@@ -127,6 +158,37 @@ class SaveLoadModel(torch.nn.Module):
         self.load_state_dict(state_dict, strict=strict)
 
 
+# Sync and flush scalar loss logging to TensorBoard this often (in training
+# steps).  Amortizing the CPU sync removes the per-step cudaDeviceSynchronize
+# that would otherwise stall the CPU and leave the GPU idle between steps.
+LOG_EVERY_STEPS = 25
+
+# EMA decay for the diffusion trainers' shadow weights.
+EMA_DECAY = 0.999
+
+
+class EMA:
+    """Exponential moving average of a model's weights (a deep-copied shadow).
+
+    The shadow model is only ever used for validation/sampling; it is never
+    trained directly, just moved toward the live model each step.
+    """
+
+    def __init__(self, model: torch.nn.Module, decay: float = EMA_DECAY):
+        self.decay = decay
+        self.model = copy.deepcopy(model)
+        self.model.eval()
+
+    def update(self, model: torch.nn.Module) -> None:
+        with torch.no_grad():
+            for ema_p, p in zip(self.model.parameters(), model.parameters()):
+                ema_p.mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+
+    def sync_from(self, model: torch.nn.Module) -> None:
+        """Reset the shadow to ``model``'s current weights (used on resume)."""
+        self.model.load_state_dict(model.state_dict())
+
+
 class TrainingLoop:
     """A little mini Keras"""
 
@@ -153,6 +215,7 @@ class TrainingLoop:
         self.epoch = 0
         self.global_step = 0
         self.model_path = train_args.model_path
+        self.ema = None  # set by subclasses in post_init
         self.post_init(train_args)
         if self.validation_direction == "higher":
             self.validation_metric = float("-inf")
@@ -164,6 +227,8 @@ class TrainingLoop:
             )
             self.model.load(self.model_path, device=self.device, strict=False)
             self._load_train_state()
+            if self.ema is not None:
+                self.ema.sync_from(self.model)
 
     def _train_state_path(self) -> str:
         return str(self.model_path) + ".train_state"
@@ -207,7 +272,10 @@ class TrainingLoop:
             is_best = validation_returned < self.validation_metric
         if is_best:
             self.validation_metric = validation_returned.item()
-            self.model.save(self.model_path)
+            if self.ema is not None:
+                self.ema.model.save(self.model_path)
+            else:
+                self.model.save(self.model_path)
             # Persist optimizer + step counters alongside the weights so a resume
             # neither restarts Adam's second-moment accumulation (a multi-k-step
             # transient) nor resets step-dependent loss schedules.
@@ -227,6 +295,10 @@ class TrainingLoop:
 
     def post_train_epoch(self):
         pass
+
+    def _update_ema(self):
+        if self.ema is not None:
+            self.ema.update(self.model)
 
     def validation(self):
         pass
@@ -250,6 +322,13 @@ class TrainingLoop:
         import pkbar
 
         try:
+            # Accumulate loss scalars on-device and sync them to the CPU only
+            # every ``LOG_EVERY_STEPS`` steps.  The per-step ``.cpu()`` the old
+            # code did forced a cudaDeviceSynchronize on every step, stalling the
+            # CPU and idling the GPU between steps.  ``last_values`` carries the
+            # previous sync's floats so pkbar still advances every step.
+            running: dict[str, torch.Tensor] = {}
+            last_values: list[tuple[str, float]] = []
             while not self.must_stop():
                 kbar = pkbar.Kbar(
                     target=len(self.train_loader),
@@ -264,11 +343,22 @@ class TrainingLoop:
                     loss, loss_info = self.train_step(batch)
                     loss.backward()
                     self.optimizer.step()
+                    self._update_ema()
 
                     self.global_step += 1
-                    kbar.update(i, values=progress_values(loss_info))
                     for key, value in loss_info.items():
-                        self.write_scalar("Losses/" + key, value)
+                        running[key] = running.get(key, 0.0) + value.detach()
+                    if self.global_step % LOG_EVERY_STEPS == 0:
+                        last_values = [
+                            (key, value.item() / LOG_EVERY_STEPS)
+                            for key, value in running.items()
+                        ]
+                        for key, mean in last_values:
+                            self.writer.add_scalar(
+                                "Losses/" + key, mean, global_step=self.global_step
+                            )
+                        running = {}
+                    kbar.update(i, values=last_values)
                     if self.global_step % 100 == 0:
                         self.writer.flush()
                     self.post_train_step()

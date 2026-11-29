@@ -22,6 +22,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+# SNR cap for the x0-space geometry loss.  The geometry head trains on the
+# denoiser's predicted x0, which is only legible at low noise levels; weighting
+# the loss by ``min(SNR, gamma) / gamma`` concentrates its gradient there.
+GEOMETRY_SNR_GAMMA = 5.0
+
+
 @dataclass
 class DiffusionConfig:
     """Configuration for the class-conditional diffusion glyph generator."""
@@ -154,8 +160,10 @@ class ExemplarDiffusionConfig:
     dim_mults: tuple[int, ...] = (1, 2, 4, 8)
     attn_dim_head: int = 32
     attn_heads: int = 4
-    # Feature-map resolutions (side length) where self-attention runs.
-    attn_resolutions: tuple[int, ...] = (8, 16)
+    # Feature-map resolutions (side length) where self-attention runs.  At
+    # image_size=128 with dim_mults=(1,2,4,8) the stage resolutions are
+    # 128, 64, 32, 16, so 8 never occurs; keep only the resolutions that exist.
+    attn_resolutions: tuple[int, ...] = (16,)
 
     # Diffusion process.
     timesteps: int = 250
@@ -168,10 +176,11 @@ class ExemplarDiffusionConfig:
     # Classifier-free guidance.  ``cond_drop_prob`` is the fraction of training
     # samples whose (codepoint, style) conditioning is replaced with a learned
     # null embedding; ``cond_scale`` is the guidance scale used at sampling.
-    # Defaults of 0.0 / 1.0 leave CFG disabled (matching the fontid model's
-    # off-by-default convention).
-    cond_drop_prob: float = 0.0
-    cond_scale: float = 1.0
+    # ``rescaled_phi`` interpolates the CFG output toward a std-preserving
+    # rescaling so guidance sharpens without over-saturating near-binary ink.
+    cond_drop_prob: float = 0.1
+    cond_scale: float = 2.0
+    rescaled_phi: float = 0.7
 
     # Training.
     learning_rate: float = 1e-4
@@ -261,10 +270,11 @@ class FontIdDiffusionConfig:
     # Classifier-free guidance.  ``cond_drop_prob`` is the fraction of training
     # samples whose (codepoint, style) conditioning is replaced with a learned
     # null embedding; ``cond_scale`` is the guidance scale used at sampling.
-    # Defaults of 0.0 / 1.0 leave CFG disabled, so old sidecars (which lack
-    # these keys) load with identical behaviour.
-    cond_drop_prob: float = 0.0
-    cond_scale: float = 1.0
+    # ``rescaled_phi`` interpolates the CFG output toward a std-preserving
+    # rescaling so guidance sharpens without over-saturating near-binary ink.
+    cond_drop_prob: float = 0.1
+    cond_scale: float = 2.0
+    rescaled_phi: float = 0.7
 
     # Training.
     learning_rate: float = 3.24e-5

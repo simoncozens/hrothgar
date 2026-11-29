@@ -11,6 +11,9 @@ em-unit labels:
 * ``render(font, codepoint=cp, size=size, frame=NORMALIZED)`` — crop-to-ink,
   stretch to a square (aspect ratio discarded); the framing the diffusion
   generator and the upscaler consume.
+* ``render(font, codepoint=cp, size=size, frame=SDF_NORMALIZED)`` — crop-to-ink
+  signed distance field (a ``[0, 1]`` field whose ``0.5`` level set is the
+  glyph boundary); :func:`sdf_to_mask` recovers the binary mask from it.
 
 Low-level helpers are private: ``_render_gid_raw`` (the FreeType bitmap, no
 canvas) and ``_normalize_bitmap`` (crop a raw bitmap to ink).  :func:`render_phrase`
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -51,6 +55,15 @@ _INK_THRESHOLD = 0.5
 # cropping blurs corners (bilinear spreads the AA ramp); rendering high and
 # *downscaling* preserves them.  4x was validated on the DMSerifText R counter.
 RENDER_SUPERSAMPLE = 4
+
+# Signed-distance-field defaults.  The field is clipped to ±SDF_CLIP_EM (in em)
+# and linearly mapped into [0, 1] with the glyph boundary at SDF_BOUNDARY, so it
+# keeps the same dark-ink / light-paper convention as coverage (inside < 0.5,
+# outside > 0.5).  Clip radius is the main knob to sweep in the SDF experiment:
+# too large saturates a stroke's interior into a flat plateau; too small throws
+# away the far-field gradient.  See :class:`SdfNormalized`.
+SDF_CLIP_EM = 0.08
+SDF_BOUNDARY = 0.5
 
 
 def _render_size(size: int) -> int:
@@ -324,6 +337,114 @@ def _geometry_from_raw(raw: _RawGlyph, ppem: int) -> dict[str, float]:
     }
 
 
+def _signed_distance(ink: np.ndarray, *, clip_px: float) -> np.ndarray:
+    """Signed Euclidean distance to a boolean mask's boundary, clipped.
+
+    ``ink`` is a 2D boolean array (``True`` = inside the glyph).  Returns a
+    float32 array of the same shape: negative inside, positive outside, with
+    magnitude the Euclidean distance to the nearest boundary pixel in *pixels*,
+    clipped to ``[-clip_px, clip_px]``.  Holes in the mask (counters like the
+    bowl of an ``o``) are correctly treated as outside — their distance comes
+    out positive, because the mask itself carries the topology.
+
+    The mask is padded by ``clip_px + 1`` ``False`` pixels before the distance
+    transform so the field is exact right up to the glyph's tight bounding-box
+    edge (a glyph whose ink reaches its FreeType bitmap edge still gets a
+    correct outside sign and distance).
+    """
+    from scipy.ndimage import distance_transform_edt
+
+    pad = int(np.ceil(clip_px)) + 1
+    padded = np.pad(ink, pad, mode="constant", constant_values=False)
+    inside = distance_transform_edt(padded)  # dist to nearest outside (False)
+    outside = distance_transform_edt(~padded)  # dist to nearest inside (True)
+    sdf = (outside - inside)[pad:-pad, pad:-pad]
+    np.clip(sdf, -clip_px, clip_px, out=sdf)
+    return sdf.astype(np.float32)
+
+
+def _extract_outline_px(
+    face,
+    gid: int,
+    axis_position: Sequence[float] | None,
+    ppem: int,
+    bitmap_left: int,
+    bitmap_top: int,
+) -> list:
+    """Extract a glyph's outline as pixel-space :class:`kurbopy.BezPath` contours.
+
+    Draws the (variation-instanced) glyph with HarfBuzz into a
+    :class:`kurbopy.BezPathCreatingPen`, then maps the font-unit outline onto the
+    same pixel grid the FreeType bitmap occupies: ``col = scale*x - bitmap_left``
+    and ``row = bitmap_top - scale*y`` (``scale = ppem / upem``).
+    """
+    import kurbopy as k
+
+    font = hb.Font(face)
+    if axis_position:
+        font.set_var_coords_design([float(v) for v in axis_position])
+    pen = k.BezPathCreatingPen()
+    font.draw_glyph_with_pen(gid, pen)
+
+    upem = face.upem or 1000
+    scale = ppem / upem
+    # kurbo Affine(a,b,c,d,e,f): x' = a*x + c*y + e ; y' = b*x + d*y + f.
+    #   col = scale*x - bitmap_left  ;  row = bitmap_top - scale*y
+    affine = k.Affine(scale, 0.0, 0.0, -scale, -float(bitmap_left), float(bitmap_top))
+    paths = list(pen.paths)
+    for path in paths:
+        path.apply_affine(affine)  # in-place
+    return paths
+
+
+def _outline_signed_distance(
+    rows: int, cols: int, paths: list, clip_px: float, *, accuracy: float = 0.1
+) -> np.ndarray:
+    """Signed distance field (pixels) to a set of pixel-space outline contours.
+
+    Magnitude is the exact Euclidean distance to the nearest outline segment
+    (via :meth:`kurbopy.PathSeg.nearest`); sign is ``-1`` inside / ``+1`` outside
+    by the nonzero winding number (via :meth:`kurbopy.BezPath.winding`).  Both
+    are bbox-pruned so pixels far from a segment (or outside every contour) are
+    skipped.  Pixels beyond ``clip_px`` saturate at ``clip_px``.
+    """
+    import kurbopy as k
+
+    segs = [seg for path in paths for seg in path.segments()]
+    dist = np.full((rows, cols), clip_px, dtype=np.float32)
+    if not segs:
+        return dist  # blank glyph: everything is outside, saturated
+
+    winding = np.zeros((rows, cols), dtype=np.int32)
+
+    # Distance to the nearest segment, pruned to each segment's expanded bbox.
+    for seg in segs:
+        bb = seg.bounding_box()
+        x0 = max(0, int(math.floor(bb.min_x() - clip_px)))
+        x1 = min(cols - 1, int(math.ceil(bb.max_x() + clip_px)))
+        y0 = max(0, int(math.floor(bb.min_y() - clip_px)))
+        y1 = min(rows - 1, int(math.ceil(bb.max_y() + clip_px)))
+        for r in range(y0, y1 + 1):
+            for c in range(x0, x1 + 1):
+                d = math.sqrt(seg.nearest(k.Point(c, r), accuracy).get_distance_sq())
+                if d < dist[r, c]:
+                    dist[r, c] = d
+
+    # Winding number, pruned to each contour's bbox (0 outside a contour).
+    for path in paths:
+        bb = path.bounding_box()
+        x0 = max(0, int(math.floor(bb.min_x())))
+        x1 = min(cols - 1, int(math.ceil(bb.max_x())))
+        y0 = max(0, int(math.floor(bb.min_y())))
+        y1 = min(rows - 1, int(math.ceil(bb.max_y())))
+        for r in range(y0, y1 + 1):
+            for c in range(x0, x1 + 1):
+                winding[r, c] += int(path.winding(k.Point(c, r)))
+
+    sign = np.where(winding != 0, -1.0, 1.0).astype(np.float32)
+    return sign * dist
+
+
 def _normalize_bitmap(
     bitmap: np.ndarray,
     bitmap_left: int,
@@ -387,6 +508,96 @@ def _normalize_bitmap(
     ]  # (1, size, size)
 
     return image, geometry
+
+
+def _sdf_normalize_bitmap(
+    bitmap: np.ndarray,
+    bitmap_left: int,
+    bitmap_top: int,
+    advance_px: float,
+    size: int,
+    ppem: int | None = None,
+    clip_em: float = SDF_CLIP_EM,
+    outline: list | None = None,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Crop a raw FreeType bitmap to its ink and produce a signed distance field.
+
+    Mirrors :func:`_normalize_bitmap`, but the returned image is a *signed
+    distance field* instead of coverage: a ``(1, size, size)`` float32 tensor in
+    ``[0, 1]`` where :data:`SDF_BOUNDARY` is the glyph boundary, values below it
+    are inside the ink (darker = deeper inside) and values above it are outside
+    (lighter = further outside).  The distance is Euclidean, in em units, and is
+    clipped to ``±clip_em`` before being linearly mapped into ``[0, 1]``.
+
+    When ``outline`` (pixel-space :class:`kurbopy.BezPath` contours from
+    :func:`_extract_outline_px`) is given, the distance is computed *exactly*
+    against the outline — subpixel-accurate, not rasterized — and the sign from
+    the outline's winding number.  Without it, the field falls back to an EDT on
+    the thresholded bitmap (coarser).
+
+    The geometry dict is identical to :func:`_normalize_bitmap` (the field and
+    the coverage render share the same ink bbox), so a generated glyph can be
+    placed back onto the baseline with the same five labels.
+    """
+    if clip_em <= 0:
+        raise ValueError("clip_em must be positive")
+    ppem = ppem if ppem is not None else size
+    raw = _RawGlyph(
+        bitmap=np.asarray(bitmap, dtype=np.uint8),
+        bitmap_left=int(bitmap_left),
+        bitmap_top=int(bitmap_top),
+        advance_px=float(advance_px),
+    )
+    geometry = _geometry_from_raw(raw, ppem)
+
+    if raw.bitmap.size == 0:
+        image = torch.ones((1, size, size), dtype=torch.float32)
+        return image, geometry
+
+    coverage = np.asarray(raw.bitmap, dtype=np.float32) / 255.0
+    ink = coverage > (1.0 - _INK_THRESHOLD)
+
+    if not ink.any():
+        image = torch.ones((1, size, size), dtype=torch.float32)
+        return image, geometry
+
+    ys, xs = ink.nonzero()
+    y0, y1 = int(ys.min()), int(ys.max())
+    x0, x1 = int(xs.min()), int(xs.max())
+
+    # Signed distance in pixels (1 em == ppem px at this render resolution),
+    # clipped to ±clip_em em, then mapped to [0, 1] with the boundary at
+    # SDF_BOUNDARY (== 0.5).  Resizing the *field* (not the mask) afterwards
+    # preserves the boundary to sub-pixel accuracy, because the field is
+    # near-linear across the zero crossing.
+    clip_px = clip_em * ppem
+    if outline:
+        sdf_px = _outline_signed_distance(
+            raw.bitmap.shape[0], raw.bitmap.shape[1], outline, clip_px
+        )
+    else:  # pragma: no cover - fallback when no outline is available
+        sdf_px = _signed_distance(ink, clip_px=clip_px)
+    sdf_em = sdf_px / ppem
+    field = (sdf_em + clip_em) / (2.0 * clip_em)
+    crop = field[y0 : y1 + 1, x0 : x1 + 1]
+    crop_t = (
+        torch.from_numpy(np.ascontiguousarray(crop)).float().unsqueeze(0).unsqueeze(0)
+    )
+    image = F.interpolate(
+        crop_t, size=(size, size), mode="bilinear", align_corners=False
+    )[0]
+
+    return image, geometry
+
+
+def sdf_to_mask(sdf, *, threshold: float = SDF_BOUNDARY):
+    """Recover the binary ink mask from a normalized signed distance field.
+
+    ``sdf`` is a ``(..., H, W)`` tensor (or array) in ``[0, 1]`` as produced by
+    :data:`SDF_NORMALIZED`.  Returns a same-shaped boolean ``True`` where the
+    field is inside the glyph (``sdf < threshold``).
+    """
+    return sdf < threshold
 
 
 def place_glyph(
@@ -635,6 +846,26 @@ class _Normalized:
 NORMALIZED = _Normalized()
 
 
+@dataclass(frozen=True)
+class SdfNormalized:
+    """Crop-to-ink signed-distance-field framing.
+
+    Pass :data:`SDF_NORMALIZED` to :func:`render`, or ``SdfNormalized(clip_em=…)``
+    for a custom clip radius.  ``clip_em`` is how far from the glyph boundary
+    (in em) the distance field saturates; the field is linearly mapped so the
+    boundary sits at :data:`SDF_BOUNDARY` and the clip radius at 0/1.
+    """
+
+    clip_em: float = SDF_CLIP_EM
+
+    def __repr__(self) -> str:  # pragma: no cover - cosmetic
+        return f"SDF_NORMALIZED(clip_em={self.clip_em})"
+
+
+# The crop-to-ink signed-distance-field framing (see :class:`SdfNormalized`).
+SDF_NORMALIZED = SdfNormalized()
+
+
 # How much to grow a font's ink envelope when framing that font.  The measured
 # outlines are the *default instance* (``glyf``/``CFF`` store one), so a render
 # at an axis extreme (``wght``/``opsz``/``GRAD``) grows past the envelope.
@@ -713,6 +944,9 @@ def render(
     * :data:`NORMALIZED` — crop-to-ink, stretch to a square, aspect ratio
       discarded.  This is the framing the diffusion generator and the upscaler
       consume.
+    * :data:`SDF_NORMALIZED` — crop-to-ink signed distance field: a ``[0, 1]``
+      tensor whose ``0.5`` level set is the glyph boundary (see
+      :class:`SdfNormalized`).
 
     The glyph is rendered supersampled (:func:`_render_size`) and downscaled so
     corners survive the AA.
@@ -731,8 +965,12 @@ def render(
 
     if frame is NORMALIZED:
         return _render_normalized(font, gid, size, axis_position)
+    if isinstance(frame, SdfNormalized):
+        return _render_sdf_normalized(font, gid, size, axis_position, frame.clip_em)
     if not isinstance(frame, Frame):
-        raise TypeError(f"frame must be a Frame or NORMALIZED, got {frame!r}")
+        raise TypeError(
+            f"frame must be a Frame, NORMALIZED or SDF_NORMALIZED, got {frame!r}"
+        )
     return _render_uniform(font, gid, size, axis_position, frame)
 
 
@@ -747,6 +985,36 @@ def _render_normalized(
     raw = _render_gid_raw(font.path, gid, rsize, axis_position=axis_position)
     image, geometry = _normalize_bitmap(
         raw.bitmap, raw.bitmap_left, raw.bitmap_top, raw.advance_px, size, ppem=rsize
+    )
+    return image[0], geometry
+
+
+def _render_sdf_normalized(
+    font,
+    gid: int,
+    size: int,
+    axis_position: Sequence[float] | None,
+    clip_em: float,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """The crop-to-ink signed-distance-field (:data:`SDF_NORMALIZED`) path."""
+    rsize = _render_size(size)
+    raw = _render_gid_raw(font.path, gid, rsize, axis_position=axis_position)
+    outline = (
+        []
+        if raw.bitmap.size == 0
+        else _extract_outline_px(
+            font.hb_face, gid, axis_position, rsize, raw.bitmap_left, raw.bitmap_top
+        )
+    )
+    image, geometry = _sdf_normalize_bitmap(
+        raw.bitmap,
+        raw.bitmap_left,
+        raw.bitmap_top,
+        raw.advance_px,
+        size,
+        ppem=rsize,
+        clip_em=clip_em,
+        outline=outline,
     )
     return image[0], geometry
 

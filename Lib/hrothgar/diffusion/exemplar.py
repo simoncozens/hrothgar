@@ -61,8 +61,9 @@ from denoising_diffusion_pytorch.classifier_free_guidance import (
     unnormalize_to_zero_to_one,
 )
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
-from hrothgar.diffusion.config import ExemplarDiffusionConfig
+from hrothgar.diffusion.config import GEOMETRY_SNR_GAMMA, ExemplarDiffusionConfig
 from hrothgar.render import (
     DESCENDER_SNAP_EPSILON,
     GEOMETRY_NAMES,
@@ -70,6 +71,20 @@ from hrothgar.render import (
     render,
 )
 from hrothgar.utils import SaveLoadModel
+
+
+# Gradient checkpointing recomputes each block's activations during backward
+# instead of storing them, cutting the UNet's activation memory ~3x at ~20-30%
+# extra compute.  This is what lets batch sizes above ~32 fit in GPU memory for
+# a dim=128, 4-level UNet.
+GRADIENT_CHECKPOINTING = True
+
+
+def _checkpoint(fn, *args):
+    """Run ``fn(*args)`` under non-reentrant gradient checkpointing."""
+    if GRADIENT_CHECKPOINTING:
+        return checkpoint(fn, *args, use_reentrant=False)
+    return fn(*args)
 
 
 def _apply_activation(raw: torch.Tensor, activation: str) -> torch.Tensor:
@@ -172,7 +187,7 @@ class ExemplarConditionalUnet(nn.Module):
         channels: int = 1,
         attn_dim_head: int = 32,
         attn_heads: int = 4,
-        attn_resolutions: tuple[int, ...] = (8, 16),
+        attn_resolutions: tuple[int, ...] = (16,),
         self_condition: bool = False,
         geometry_std: tuple[float, ...] | None = None,
     ) -> None:
@@ -390,11 +405,15 @@ class ExemplarConditionalUnet(nn.Module):
         style: torch.Tensor,
         glyph: torch.Tensor,
         gt_geometry: torch.Tensor,
+        weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Per-label variance-normalised MSE in em units (see ``fontid``)."""
         pred = self.predict_geometry(codepoint, style, glyph, snap=False)
         se = (pred - gt_geometry) ** 2
-        return (se / self.geometry_std.square()).mean()
+        per_sample = (se / self.geometry_std.square()).mean(dim=1)
+        if weight is not None:
+            return (per_sample * weight).mean()
+        return per_sample.mean()
 
     def forward(
         self,
@@ -416,27 +435,27 @@ class ExemplarConditionalUnet(nn.Module):
 
         h = []
         for block1, block2, attn, downsample in self.downs:
-            x = block1(x, time_emb=t, class_emb=c)
+            x = _checkpoint(block1, x, t, c)
             h.append(x)
-            x = block2(x, time_emb=t, class_emb=c)
-            x = attn(x)
+            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
 
-        x = self.mid_block1(x, time_emb=t, class_emb=c)
-        x = self.mid_attn(x)
-        x = self.mid_block2(x, time_emb=t, class_emb=c)
+        x = _checkpoint(self.mid_block1, x, t, c)
+        x = _checkpoint(self.mid_attn, x)
+        x = _checkpoint(self.mid_block2, x, t, c)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
-            x = block1(x, time_emb=t, class_emb=c)
+            x = _checkpoint(block1, x, t, c)
             x = torch.cat((x, h.pop()), dim=1)
-            x = block2(x, time_emb=t, class_emb=c)
-            x = attn(x)
+            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(attn, x)
             x = upsample(x)
 
         x = torch.cat((x, r), dim=1)
-        x = self.final_res_block(x, time_emb=t, class_emb=c)
+        x = _checkpoint(self.final_res_block, x, t, c)
         return self.final_conv(x)
 
 
@@ -461,6 +480,7 @@ class ExemplarDiffusion(nn.Module):
         min_snr_gamma: float = 5.0,
         cond_drop_prob: float = 0.0,
         cond_scale: float = 1.0,
+        rescaled_phi: float = 0.7,
     ) -> None:
         super().__init__()
         assert model.channels == model.out_dim
@@ -471,6 +491,7 @@ class ExemplarDiffusion(nn.Module):
         self.min_snr_gamma = min_snr_gamma
         self.cond_drop_prob = cond_drop_prob
         self.cond_scale = cond_scale
+        self.rescaled_phi = rescaled_phi
 
         if beta_schedule == "linear":
             betas = linear_beta_schedule(timesteps)
@@ -519,6 +540,16 @@ class ExemplarDiffusion(nn.Module):
             - extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
         )
 
+    def geometry_weight(self, t: torch.Tensor) -> torch.Tensor:
+        """SNR-based weight for the x0-space geometry loss, ``(B,)`` in ``[0, 1]``.
+
+        See :meth:`FontIdDiffusion.geometry_weight` — the geometry head trains on
+        the denoiser's own ``x0_pred``, which is only legible at low noise levels.
+        """
+        snr = self.alphas_cumprod[t] / (1.0 - self.alphas_cumprod[t])
+        gamma = self.min_snr_gamma if (self.min_snr_gamma or 0) > 0 else GEOMETRY_SNR_GAMMA
+        return snr.clamp(max=gamma) / gamma
+
     def p_losses(self, x_start, t, style, codepoint, noise=None):
         """Return just the diffusion loss (convenience over ``p_losses_with_x0``)."""
         return self.p_losses_with_x0(x_start, t, style, codepoint, noise)[0]
@@ -560,7 +591,7 @@ class ExemplarDiffusion(nn.Module):
             weight = snr.clamp(max=self.min_snr_gamma) / snr
             loss = (loss * weight).mean()
 
-        return loss, unnormalize_to_zero_to_one(x0_pred).clamp(0.0, 1.0)
+        return loss, unnormalize_to_zero_to_one(x0_pred).clamp(0.0, 1.0), t
 
     def forward(self, img, style, codepoint, times=None):
         return self.forward_with_x0(img, style, codepoint, times)[0]
@@ -610,7 +641,17 @@ class ExemplarDiffusion(nn.Module):
                     x_self_cond=x_start,
                     cond_drop=torch.ones(b, dtype=torch.bool, device=device),
                 )
-                pred_noise = uncond + self.cond_scale * (pred_noise - uncond)
+                cond = pred_noise
+                scaled = uncond + self.cond_scale * (cond - uncond)
+                if self.rescaled_phi and self.rescaled_phi > 0:
+                    std = lambda t: torch.std(
+                        t, dim=tuple(range(1, t.ndim)), keepdim=True
+                    )
+                    rescaled = scaled * (std(cond) / std(scaled))
+                    scaled = rescaled * self.rescaled_phi + scaled * (
+                        1.0 - self.rescaled_phi
+                    )
+                pred_noise = scaled
             x_start = self.predict_start_from_noise(img, time_cond, pred_noise)
             x_start = x_start.clamp(-1.0, 1.0)
 
@@ -683,6 +724,7 @@ class ExemplarDiffusionModel(SaveLoadModel):
             min_snr_gamma=config.min_snr_gamma,
             cond_drop_prob=config.cond_drop_prob,
             cond_scale=config.cond_scale,
+            rescaled_phi=config.rescaled_phi,
         )
 
     def encode_style(self, evidence: torch.Tensor) -> torch.Tensor:
@@ -755,7 +797,8 @@ class ExemplarDiffusionModel(SaveLoadModel):
 
     def forward_with_x0(
         self, img: torch.Tensor, style: torch.Tensor, codepoint: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(diffusion_loss, predicted_x0, t)`` for one training batch."""
         return self.diffusion.forward_with_x0(img, style, codepoint)
 
     @torch.no_grad()
@@ -779,9 +822,10 @@ class ExemplarDiffusionModel(SaveLoadModel):
         style: torch.Tensor,
         glyph: torch.Tensor,
         gt_geometry: torch.Tensor,
+        weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.diffusion.model.geometry_loss(
-            codepoint, style, glyph, gt_geometry
+            codepoint, style, glyph, gt_geometry, weight=weight
         )
 
 

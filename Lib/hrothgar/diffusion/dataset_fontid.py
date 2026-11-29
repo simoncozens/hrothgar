@@ -60,12 +60,35 @@ from hrothgar.dataset import (
     units_to_dicts,
 )
 from hrothgar.dataset_constants import LATIN_KERNEL
+from hrothgar.fontquant import FontQuantTable, load_default_or_none
 from hrothgar.googlefonts import GoogleFont, GoogleFonts, StandaloneFont
 from hrothgar.render import GEOMETRY_SPEC, NORMALIZED, geometry_tensor, render
 
 NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "8"))
 
 RUPEE = ord("\u20b9")  # U+20B9 — the acceptance glyph
+
+
+def _filter_usable_units(
+    units: Sequence[Unit], font_metadata: FontQuantTable
+) -> list[Unit]:
+    """Drop all-caps / small-caps / blank fonts before stratified selection.
+
+    An all-caps or small-caps font puts an uppercase (or small-cap) shape in
+    every lowercase slot, so training a lowercase codepoint on it teaches that
+    "E is an e" (the content detector's rule).  A blank font (Adobe Blank)
+    renders empty images in every slot.  Both signals come from fontquant.
+    """
+    out: list[Unit] = []
+    for unit in units:
+        inst = _regular_instance(unit)
+        if inst is None:
+            continue
+        if font_metadata.has_lowercase(inst.path) and not font_metadata.is_blank(
+            inst.path
+        ):
+            out.append(unit)
+    return out
 
 
 class RupeeFontSampler(StratifiedFontSampler):
@@ -259,6 +282,9 @@ class FontIdDatasetMaker:
         if units is None:
             gf = GoogleFonts(str(self.repo))
             units = sampler.build_units(gf, needed_codepoints=base)
+        font_metadata = load_default_or_none()
+        if font_metadata is not None:
+            units = _filter_usable_units(units, font_metadata)
         if num_instances <= 0:
             raise ValueError(
                 "num_instances must be a positive integer (the stratified "
