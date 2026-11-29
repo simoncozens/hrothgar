@@ -373,23 +373,37 @@ def _extract_outline_px(
 ) -> list:
     """Extract a glyph's outline as pixel-space :class:`kurbopy.BezPath` contours.
 
-    Draws the (variation-instanced) glyph with HarfBuzz into a
-    :class:`kurbopy.BezPathCreatingPen`, then maps the font-unit outline onto the
-    same pixel grid the FreeType bitmap occupies: ``col = scale*x - bitmap_left``
-    and ``row = bitmap_top - scale*y`` (``scale = ppem / upem``).
+    Draws the (variation-instanced) glyph with HarfBuzz, removes overlaps (a
+    union via skia-pathops) so internal segments from overlapping or
+    self-intersecting contours don't become spurious zero-distance ridges in the
+    SDF, then maps the font-unit outline onto the same pixel grid the FreeType
+    bitmap occupies: ``col = scale*x - bitmap_left`` and
+    ``row = bitmap_top - scale*y`` (``scale = ppem / upem``).
+
+    Overlap removal falls back to the raw outline if pathops rejects a glyph.
     """
     import kurbopy as k
 
     font = hb.Font(face)
     if axis_position:
         font.set_var_coords_design([float(v) for v in axis_position])
+
     pen = k.BezPathCreatingPen()
-    font.draw_glyph_with_pen(gid, pen)
+    try:
+        import pathops
+        from fontTools.ttLib.removeOverlaps import _simplify
+
+        skpath = pathops.Path()
+        font.draw_glyph_with_pen(gid, skpath.getPen())
+        skpath = _simplify(skpath, str(gid))  # union: remove overlaps
+        skpath.draw(pen)
+    except Exception:
+        # Fall back to the raw outline (no overlap removal) if pathops fails.
+        pen = k.BezPathCreatingPen()
+        font.draw_glyph_with_pen(gid, pen)
 
     upem = face.upem or 1000
     scale = ppem / upem
-    # kurbo Affine(a,b,c,d,e,f): x' = a*x + c*y + e ; y' = b*x + d*y + f.
-    #   col = scale*x - bitmap_left  ;  row = bitmap_top - scale*y
     affine = k.Affine(scale, 0.0, 0.0, -scale, -float(bitmap_left), float(bitmap_top))
     paths = list(pen.paths)
     for path in paths:

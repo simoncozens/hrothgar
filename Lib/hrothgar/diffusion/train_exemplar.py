@@ -103,12 +103,14 @@ class ExemplarTrainingLoop(TrainingLoop):
             f.write("\n")
 
         self.model = build_exemplar_model(config).to(self.device)
-        self.ema = EMA(self.model, decay=EMA_DECAY)
         self.memory_coupling_weight = train_args.memory_coupling_weight
         # Warm-start the per-font memory bank from the style encoder over a
         # broad probe glyph set, so training begins from exemplar-derived style
-        # vectors rather than random rows.
-        self.model.warm_start_memory(maker.instances)
+        # vectors rather than random rows.  Skipped on resume: the loaded
+        # checkpoint already carries a trained bank.
+        if not Path(train_args.model_path).exists():
+            self.model.warm_start_memory(maker.instances)
+        self.ema = EMA(self.model, decay=EMA_DECAY)
         self.geometry_weight = train_args.geometry_weight
         self.base_lr = train_args.learning_rate
         self.warmup_steps = train_args.warmup_steps
@@ -128,7 +130,7 @@ class ExemplarTrainingLoop(TrainingLoop):
         self.train_loader = maker.train_loader()
         self.val_loader = maker.val_loader()
 
-        self.lpips = LPIPS().to(self.device)
+        self.lpips = LPIPS(use_dropout=False).eval().to(self.device)
         self.ssim = StructuralSimilarityIndexMeasure(data_range=1.0).to(self.device)
 
         self.target_steps = train_args.target_steps
@@ -208,7 +210,7 @@ class ExemplarTrainingLoop(TrainingLoop):
                 recs = recs.float().clamp(0.0, 1.0)
                 pred_geometry = pred_geometry.float()
                 l1s.append(F.l1_loss(recs, gts))
-                lpipss.append(self.lpips(recs, gts).mean())
+                lpipss.append(self.lpips(2 * recs - 1, 2 * gts - 1).mean())
                 ssims.append(self.ssim(recs, gts))
                 geo_mses.append(F.mse_loss(pred_geometry, geometry))
                 geo_per_value.append(((pred_geometry - geometry) ** 2).mean(0))
@@ -263,7 +265,7 @@ class ExemplarTrainingLoop(TrainingLoop):
             gt_cells.append(torch.from_numpy(g_canvas))
         pred = torch.stack(pred_cells).unsqueeze(1).to(self.device)
         gt = torch.stack(gt_cells).unsqueeze(1).to(self.device)
-        return self.lpips(pred, gt).mean()
+        return self.lpips(2 * pred - 1, 2 * gt - 1).mean()
 
     def visualize(self):
         batch = self.maker.random_val_batch(8)
@@ -455,7 +457,7 @@ if __name__ == "__main__":
     parser.add_argument("--num-evidence-glyphs", type=int, default=8)
     parser.add_argument("--memory-coupling-weight", type=float, default=0.1)
     parser.add_argument("--timesteps", type=int, default=1000)
-    parser.add_argument("--sampling-timesteps", type=int, default=100)
+    parser.add_argument("--sampling-timesteps", type=int, default=50)
     parser.add_argument("--min-snr-gamma", type=float, default=5.0)
     parser.add_argument(
         "--cond-drop-prob",
@@ -483,7 +485,7 @@ if __name__ == "__main__":
         default="bf16",
         help="Training precision (bf16 = AMP, fp32 = no AMP)",
     )
-    parser.add_argument("--validation-every", type=int, default=1000)
+    parser.add_argument("--validation-every", type=int, default=2500)
     parser.add_argument("--validation-batches", type=int, default=20)
     parser.add_argument(
         "--model-path", type=str, default=DEFAULT_MODEL_PATH

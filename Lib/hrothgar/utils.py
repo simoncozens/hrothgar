@@ -179,10 +179,13 @@ class EMA:
         self.model = copy.deepcopy(model)
         self.model.eval()
 
-    def update(self, model: torch.nn.Module) -> None:
+    def update(self, model: torch.nn.Module, step: int) -> None:
+        # Warm the decay rate up from a small value so the shadow doesn't lag
+        # behind early training on random-init weights (min(decay, (1+s)/(10+s))).
+        decay = min(self.decay, (1 + step) / (10 + step))
         with torch.no_grad():
             for ema_p, p in zip(self.model.parameters(), model.parameters()):
-                ema_p.mul_(self.decay).add_(p.detach(), alpha=1.0 - self.decay)
+                ema_p.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
 
     def sync_from(self, model: torch.nn.Module) -> None:
         """Reset the shadow to ``model``'s current weights (used on resume)."""
@@ -246,6 +249,8 @@ class TrainingLoop:
             return
         try:
             state = torch.load(path, map_location=self.device)
+            if "live_model" in state:
+                self.model.load_state_dict(state["live_model"], strict=False)
             self.optimizer.load_state_dict(state["optimizer"])
             self.global_step = int(state.get("global_step", self.global_step))
             self.epoch = int(state.get("epoch", self.epoch))
@@ -281,6 +286,7 @@ class TrainingLoop:
             # transient) nor resets step-dependent loss schedules.
             torch.save(
                 {
+                    "live_model": self.model.state_dict(),
                     "optimizer": self.optimizer.state_dict(),
                     "global_step": self.global_step,
                     "epoch": self.epoch,
@@ -298,7 +304,7 @@ class TrainingLoop:
 
     def _update_ema(self):
         if self.ema is not None:
-            self.ema.update(self.model)
+            self.ema.update(self.model, self.global_step)
 
     def validation(self):
         pass

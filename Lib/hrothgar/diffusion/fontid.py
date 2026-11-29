@@ -569,29 +569,44 @@ class FontIdDiffusion(nn.Module):
         x_start = None
         for time, time_next in time_pairs:
             time_cond = torch.full((b,), time, device=device, dtype=torch.long)
-            pred_noise = self.model(
-                img, time_cond, codepoint, font_meta, x_self_cond=x_start
-            )
             if self.cond_scale != 1.0:
-                uncond = self.model(
-                    img,
-                    time_cond,
-                    codepoint,
-                    font_meta,
-                    x_self_cond=x_start,
-                    cond_drop=torch.ones(b, dtype=torch.bool, device=device),
+                # Batch cond + uncond into one 2*B forward (halves kernel-launch
+                # overhead vs two B-batch passes).  The unconditional half gets a
+                # zero self-cond and the null conditioning, matching training.
+                x_self_cond2 = (
+                    None
+                    if x_start is None
+                    else torch.cat([x_start, torch.zeros_like(x_start)], dim=0)
                 )
-                cond = pred_noise
+                out = self.model(
+                    torch.cat([img, img], dim=0),
+                    torch.cat([time_cond, time_cond], dim=0),
+                    torch.cat([codepoint, codepoint], dim=0),
+                    torch.cat([font_meta, font_meta], dim=0),
+                    x_self_cond=x_self_cond2,
+                    cond_drop=torch.cat(
+                        [
+                            torch.zeros(b, dtype=torch.bool, device=device),
+                            torch.ones(b, dtype=torch.bool, device=device),
+                        ],
+                        dim=0,
+                    ),
+                ).float()
+                cond, uncond = out.chunk(2, dim=0)
                 scaled = uncond + self.cond_scale * (cond - uncond)
                 if self.rescaled_phi and self.rescaled_phi > 0:
                     std = lambda t: torch.std(
                         t, dim=tuple(range(1, t.ndim)), keepdim=True
                     )
-                    rescaled = scaled * (std(cond) / std(scaled))
+                    rescaled = scaled * (std(cond) / std(scaled).clamp_min(1e-6))
                     scaled = rescaled * self.rescaled_phi + scaled * (
                         1.0 - self.rescaled_phi
                     )
                 pred_noise = scaled
+            else:
+                pred_noise = self.model(
+                    img, time_cond, codepoint, font_meta, x_self_cond=x_start
+                ).float()
             x_start = self.predict_start_from_noise(img, time_cond, pred_noise)
             x_start = x_start.clamp(-1.0, 1.0)
 
