@@ -23,7 +23,14 @@ from torchmetrics.image import StructuralSimilarityIndexMeasure
 from hrothgar.diffusion.config import FontIdDiffusionConfig
 from hrothgar.diffusion.dataset_fontid import FontIdDatasetMaker
 from hrothgar.diffusion.fontid import build_fontid_model
-from hrothgar.render import GEOMETRY_NAMES, NORMALIZED, place_glyph, render
+from hrothgar.render import (
+    GEOMETRY_NAMES,
+    NORMALIZED,
+    Frame,
+    crop_placed_to_frame,
+    place_glyph,
+    render,
+)
 from hrothgar.llamagen_lpips import LPIPS
 from hrothgar.utils import (
     EMA,
@@ -33,6 +40,12 @@ from hrothgar.utils import (
     load_cli_defaults,
     optimizer_param_groups,
 )
+
+
+# Tight frame for the placed-back LPIPS: the glyph region (not the full 2em
+# placement canvas), so the metric is sensitive to shape + scale/position rather
+# than being swamped by the identical white background.
+PLACED_LPIPS_FRAME = Frame(-0.2, 1.2, -0.2, 1.2)
 
 
 class FontIdTrainingLoop(TrainingLoop):
@@ -228,9 +241,9 @@ class FontIdTrainingLoop(TrainingLoop):
     def _placed_lpips(self, recs, gts, pred_geometry, geometry) -> torch.Tensor:
         """LPIPS between glyphs placed back on the baseline (pred vs GT geometry).
 
-        This measures the artifact inference actually ships: it penalises
-        scale/position/advance errors in addition to shape, unlike the crop-to-ink
-        NORMALIZED LPIPS which ignores placement entirely.
+        Places each glyph, then re-frames both into a tight frame so the glyph
+        (not the mostly-white 2em canvas) fills the image.  This penalises
+        scale/position/advance errors in addition to shape.
         """
         recs_np = recs.detach().cpu().numpy()[:, 0]
         gts_np = gts.detach().cpu().numpy()[:, 0]
@@ -241,8 +254,16 @@ class FontIdTrainingLoop(TrainingLoop):
         for rec, gt, pg, gg in zip(recs_np, gts_np, pred_geo, gt_geo):
             p_canvas, _, _, _ = place_glyph(rec, pg.tolist())
             g_canvas, _, _, _ = place_glyph(gt, gg.tolist())
-            pred_cells.append(torch.from_numpy(p_canvas))
-            gt_cells.append(torch.from_numpy(g_canvas))
+            pred_cells.append(
+                torch.from_numpy(
+                    crop_placed_to_frame(p_canvas, PLACED_LPIPS_FRAME, size=128)
+                )
+            )
+            gt_cells.append(
+                torch.from_numpy(
+                    crop_placed_to_frame(g_canvas, PLACED_LPIPS_FRAME, size=128)
+                )
+            )
         pred = torch.stack(pred_cells).unsqueeze(1).to(self.device)
         gt = torch.stack(gt_cells).unsqueeze(1).to(self.device)
         return self.lpips(2 * pred - 1, 2 * gt - 1).mean()
