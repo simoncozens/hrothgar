@@ -576,7 +576,7 @@ class FontIdDiffusion(nn.Module):
                 x_self_cond2 = (
                     None
                     if x_start is None
-                    else torch.cat([x_start, torch.zeros_like(x_start)], dim=0)
+                    else torch.cat([x_start, x_start], dim=0)
                 )
                 out = self.model(
                     torch.cat([img, img], dim=0),
