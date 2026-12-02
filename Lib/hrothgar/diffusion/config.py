@@ -160,15 +160,14 @@ class ExemplarDiffusionConfig:
     dim_mults: tuple[int, ...] = (1, 2, 4, 8)
     attn_dim_head: int = 32
     attn_heads: int = 4
+    # Full scaled-dot-product attention (SDPA) with QK-Norm and heads scaled by
+    # channel width (heads = dim // attn_dim_head), instead of the vendored
+    # narrow full attention.  Pair with attn_resolutions=(16, 32).  Off = current.
+    full_attention: bool = False
     # Feature-map resolutions (side length) where self-attention runs.  At
     # image_size=128 with dim_mults=(1,2,4,8) the stage resolutions are
     # 128, 64, 32, 16, so 8 never occurs; keep only the resolutions that exist.
     attn_resolutions: tuple[int, ...] = (16,)
-
-    # CoordConv: concatenate a ``[-1, 1]`` (x, y) coordinate grid to the input
-    # at ``init_conv`` (2 extra channels, near-zero cost) so convolutions can
-    # read absolute position (baseline, x-height, bilateral symmetry).
-    coord_conv: bool = False
 
     # Diffusion process.
     timesteps: int = 250
@@ -253,18 +252,16 @@ class FontIdDiffusionConfig:
     dim_mults: tuple[int, ...] = (1, 2, 4, 8)
     attn_dim_head: int = 32
     attn_heads: int = 4
+    # Full scaled-dot-product attention (SDPA) at 32×32 & 16×16 with QK-Norm
+    # and heads scaled by channel width (heads = dim // attn_dim_head), replacing
+    # the vendored LinearAttention / narrow full attention.  Off = current setup.
+    full_attention: bool = False
     # Width of the style conditioning embeddings (family / style bucket / italic
     # residual).  Decoupled from ``dim`` (and therefore from the time embedding
     # width ``dim * 4``) so style capacity can be tuned independently of the
     # denoiser width.  Defaults to 2x the content (codepoint) embedding, which
     # stays at ``dim * 4``.
     style_emb_dim: int = 1024
-
-    # CoordConv: concatenate a ``[-1, 1]`` (x, y) coordinate grid to the input
-    # at ``init_conv`` (2 extra channels, near-zero cost) so convolutions are no
-    # longer translation-equivariant and can read absolute position (baseline,
-    # x-height, vertical stems, bilateral symmetry).
-    coord_conv: bool = False
 
     # Diffusion process.
     timesteps: int = 1000

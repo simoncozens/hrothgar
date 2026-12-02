@@ -91,7 +91,7 @@ class FontIdTrainingLoop(TrainingLoop):
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
             rescaled_phi=train_args.rescaled_phi,
-            coord_conv=train_args.coord_conv,
+            full_attention=train_args.full_attention,
         )
         config.save_sidecar(
             train_args.model_path,
@@ -520,10 +520,10 @@ if __name__ == "__main__":
         help="Width of the family/style conditioning embeddings (decoupled from --dim)",
     )
     parser.add_argument(
-        "--coord-conv",
+        "--full-attention",
         action="store_true",
-        help="Concatenate a [-1,1] (x,y) coordinate grid to the UNet input "
-        "(CoordConv) so convolutions can read absolute position",
+        help="Use full SDPA attention (QK-Norm + heads scaled by width) at "
+        "32x32 and 16x16 instead of the vendored LinearAttention / narrow attention",
     )
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--sampling-timesteps", type=int, default=50)

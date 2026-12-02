@@ -46,6 +46,7 @@ from denoising_diffusion_pytorch.classifier_free_guidance import (
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from hrothgar.diffusion.attention import SDPAAttention
 from hrothgar.diffusion.config import GEOMETRY_SNR_GAMMA, FontIdDiffusionConfig
 from hrothgar.render import (
     DESCENDER_SNAP_EPSILON,
@@ -103,7 +104,7 @@ class FontIdConditionalUnet(nn.Module):
         attn_heads: int = 4,
         style_emb_dim: int = 1024,
         self_condition: bool = False,
-        coord_conv: bool = False,
+        full_attention: bool = False,
         geometry_std: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
@@ -122,21 +123,14 @@ class FontIdConditionalUnet(nn.Module):
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
-        self.coord_conv = coord_conv
+        self.full_attention = full_attention
+        self.attn_heads = attn_heads
+        self.attn_dim_head = attn_dim_head
 
         # With self-conditioning the denoiser also receives its own predicted
         # x0 from the previous step, concatenated channel-wise with x.
-        # CoordConv additionally appends a ``[-1, 1]`` (x, y) coordinate grid so
-        # the convolutions can read absolute position (baseline, x-height,
-        # bilateral symmetry) instead of being translation-equivariant.
-        input_channels = channels * (2 if self_condition else 1) + (2 if coord_conv else 0)
+        input_channels = channels * (2 if self_condition else 1)
         self.init_conv = nn.Conv2d(input_channels, dim, 7, padding=3)
-        if coord_conv:
-            coords = torch.linspace(-1.0, 1.0, image_size)
-            yy, xx = torch.meshgrid(coords, coords, indexing="ij")
-            self.register_buffer(
-                "coord_grid", torch.stack((xx, yy), dim=0).unsqueeze(0), persistent=False
-            )
 
         dims = [dim, *map(lambda m: dim * m, dim_mults)]
         in_out = list(zip(dims[:-1], dims[1:]))
@@ -208,19 +202,14 @@ class FontIdConditionalUnet(nn.Module):
         self.ups = nn.ModuleList([])
         for ind, (dim_in, dim_out) in enumerate(in_out):
             is_last = ind >= (num_resolutions - 1)
+            res = image_size // (2**ind)
+            attn = self._spatial_attention(dim_in, res)
             self.downs.append(
                 nn.ModuleList(
                     [
                         resnet_block(dim_in, dim_in),
                         resnet_block(dim_in, dim_in),
-                        Residual(
-                            PreNorm(
-                                dim_in,
-                                LinearAttention(
-                                    dim_in, heads=attn_heads, dim_head=attn_dim_head
-                                ),
-                            )
-                        ),
+                        attn,
                         (
                             Downsample(dim_in, dim_out)
                             if not is_last
@@ -232,28 +221,19 @@ class FontIdConditionalUnet(nn.Module):
 
         mid_dim = dims[-1]
         self.mid_block1 = resnet_block(mid_dim, mid_dim)
-        self.mid_attn = Residual(
-            PreNorm(
-                mid_dim, Attention(mid_dim, heads=attn_heads, dim_head=attn_dim_head)
-            )
-        )
+        self.mid_attn = self._mid_attention(mid_dim)
         self.mid_block2 = resnet_block(mid_dim, mid_dim)
 
         for ind, (dim_in, dim_out) in enumerate(reversed(in_out)):
             is_last = ind == (len(in_out) - 1)
+            res = image_size // (2 ** (num_resolutions - 1 - ind))
+            attn = self._spatial_attention(dim_out, res)
             self.ups.append(
                 nn.ModuleList(
                     [
                         resnet_block(dim_out + dim_in, dim_out),
                         resnet_block(dim_out + dim_in, dim_out),
-                        Residual(
-                            PreNorm(
-                                dim_out,
-                                LinearAttention(
-                                    dim_out, heads=attn_heads, dim_head=attn_dim_head
-                                ),
-                            )
-                        ),
+                        attn,
                         (
                             Upsample(dim_out, dim_in)
                             if not is_last
@@ -265,6 +245,31 @@ class FontIdConditionalUnet(nn.Module):
 
         self.final_res_block = resnet_block(dim * 2, dim)
         self.final_conv = nn.Conv2d(dim, channels, 1)
+
+    def _spatial_attention(self, dim: int, res: int) -> nn.Module:
+        """Attention for a down/up stage whose feature map is ``dim`` @ ``res``.
+
+        Default (``full_attention=False``) is the vendored ``LinearAttention`` at
+        every resolution.  ``full_attention=True`` replaces it with full SDPA
+        attention (QK-Norm + heads scaled by channel width) but only at 32×32 and
+        16×16, where global context can coordinate alignment; finer stages are
+        conv-only.
+        """
+        if self.full_attention:
+            if res not in (32, 16):
+                return nn.Identity()
+            fn = SDPAAttention(dim, dim_head=self.attn_dim_head)
+        else:
+            fn = LinearAttention(dim, heads=self.attn_heads, dim_head=self.attn_dim_head)
+        return Residual(PreNorm(dim, fn))
+
+    def _mid_attention(self, dim: int) -> nn.Module:
+        """Attention for the mid block (always full attention)."""
+        if self.full_attention:
+            fn = SDPAAttention(dim, dim_head=self.attn_dim_head)
+        else:
+            fn = Attention(dim, heads=self.attn_heads, dim_head=self.attn_dim_head)
+        return Residual(PreNorm(dim, fn))
 
     def _cond(
         self,
@@ -366,10 +371,6 @@ class FontIdConditionalUnet(nn.Module):
         if self.self_condition:
             x_self_cond = default(x_self_cond, lambda: torch.zeros_like(x))
             x = torch.cat((x_self_cond, x), dim=1)
-
-        if self.coord_conv:
-            grid = self.coord_grid.expand(x.shape[0], -1, -1, -1).to(dtype=x.dtype)
-            x = torch.cat((x, grid), dim=1)
 
         x = self.init_conv(x)
         r = x.clone()
@@ -665,7 +666,7 @@ class FontIdDiffusionModel(SaveLoadModel):
             attn_heads=config.attn_heads,
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
-            coord_conv=config.coord_conv,
+            full_attention=config.full_attention,
             geometry_std=config.geometry_std,
         )
         self.diffusion = FontIdDiffusion(
