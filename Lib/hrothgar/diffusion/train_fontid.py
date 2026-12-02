@@ -31,7 +31,6 @@ from hrothgar.render import (
     place_glyph,
     render,
 )
-from hrothgar.llamagen_lpips import LPIPS
 from hrothgar.utils import (
     EMA,
     EMA_DECAY,
@@ -42,10 +41,10 @@ from hrothgar.utils import (
 )
 
 
-# Tight frame for the placed-back LPIPS: the glyph region (not the full 2em
+# Tight frame for the placed-back metric: the glyph region (not the full 2em
 # placement canvas), so the metric is sensitive to shape + scale/position rather
 # than being swamped by the identical white background.
-PLACED_LPIPS_FRAME = Frame(-0.2, 1.2, -0.2, 1.2)
+PLACED_FRAME = Frame(-0.2, 1.2, -0.2, 1.2)
 
 
 class FontIdTrainingLoop(TrainingLoop):
@@ -133,14 +132,13 @@ class FontIdTrainingLoop(TrainingLoop):
         self.train_loader = maker.train_loader()
         self.val_loader = maker.val_loader()
 
-        self.lpips = LPIPS(use_dropout=False).eval().to(self.device)
         self.ssim = StructuralSimilarityIndexMeasure(data_range=1.0).to(self.device)
 
         self.target_steps = train_args.target_steps
         self.validation_every = train_args.validation_every
         self.validation_batches = train_args.validation_batches
         self.num_epochs = (self.target_steps // max(len(self.train_loader), 1)) + 1
-        self.validation_direction = "lower"  # minimize held-out LPIPS
+        self.validation_direction = "higher"  # maximize held-out placed SSIM
 
     def _autocast_context(self):
         if not self.use_amp:
@@ -186,9 +184,9 @@ class FontIdTrainingLoop(TrainingLoop):
 
         self.model.eval()
         with torch.no_grad():
-            l1s, lpipss, ssims = [], [], []
+            l1s, ssims = [], []
             geo_mses, geo_per_value = [], []
-            placed_lpipss = []
+            placed_ssims = []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
                 codepoints = batch["codepoints"].to(self.device)
                 font_meta = batch["font_meta"].to(self.device)
@@ -200,23 +198,20 @@ class FontIdTrainingLoop(TrainingLoop):
                     pred_geometry = self.ema.model.predict_geometry(
                         codepoints, font_meta, recs
                     )
-                # Metrics in fp32 (LPIPS/SSIM are precision-sensitive).
+                # Metrics in fp32 (SSIM is precision-sensitive).
                 recs = recs.float().clamp(0.0, 1.0)
                 pred_geometry = pred_geometry.float()
                 l1s.append(F.l1_loss(recs, gts))
-                lpipss.append(self.lpips(2 * recs - 1, 2 * gts - 1).mean())
                 ssims.append(self.ssim(recs, gts))
                 geo_mses.append(F.mse_loss(pred_geometry, geometry))
                 geo_per_value.append(((pred_geometry - geometry) ** 2).mean(0))
-                placed_lpipss.append(
-                    self._placed_lpips(recs, gts, pred_geometry, geometry)
+                placed_ssims.append(
+                    self._placed_ssim(recs, gts, pred_geometry, geometry)
                 )
 
             l1 = torch.stack(l1s).mean()
-            lpips = torch.stack(lpipss).mean()
             ssim = torch.stack(ssims).mean()
             self.write_scalar("Validation/L1", l1)
-            self.write_scalar("Validation/LPIPS", lpips)
             self.write_scalar("Validation/SSIM", ssim)
             self.writer.add_scalar(
                 "LearningRate",
@@ -232,19 +227,22 @@ class FontIdTrainingLoop(TrainingLoop):
 
             # Checkpoint on the *placed-back* glyph (shape + placement), not the
             # crop-to-ink square: that is the artifact inference actually ships.
-            placed_lpips = torch.stack(placed_lpipss).mean()
-            self.write_scalar("Validation/LPIPS_placed", placed_lpips)
-            self.checkpoint_if_best(placed_lpips)
+            placed_ssim = torch.stack(placed_ssims).mean()
+            self.write_scalar("Validation/SSIM_placed", placed_ssim)
+            self.checkpoint_if_best(placed_ssim)
             self.visualize()
 
         self.model.train()
 
-    def _placed_lpips(self, recs, gts, pred_geometry, geometry) -> torch.Tensor:
-        """LPIPS between glyphs placed back on the baseline (pred vs GT geometry).
+    def _placed_ssim(self, recs, gts, pred_geometry, geometry) -> torch.Tensor:
+        """SSIM between glyphs placed back on the baseline (pred vs GT geometry).
 
         Places each glyph, then re-frames both into a tight frame so the glyph
         (not the mostly-white 2em canvas) fills the image.  This penalises
-        scale/position/advance errors in addition to shape.
+        scale/position/advance errors in addition to shape.  SSIM (rather than
+        LPIPS) is used because it is non-negative and grayscale-appropriate:
+        LPIPS's VGG features are out-of-distribution for glyphs and can go
+        negative, which breaks ``lower is better`` checkpointing.
         """
         recs_np = recs.detach().cpu().numpy()[:, 0]
         gts_np = gts.detach().cpu().numpy()[:, 0]
@@ -257,17 +255,17 @@ class FontIdTrainingLoop(TrainingLoop):
             g_canvas, _, _, _ = place_glyph(gt, gg.tolist())
             pred_cells.append(
                 torch.from_numpy(
-                    crop_placed_to_frame(p_canvas, PLACED_LPIPS_FRAME, size=128)
+                    crop_placed_to_frame(p_canvas, PLACED_FRAME, size=128)
                 )
             )
             gt_cells.append(
                 torch.from_numpy(
-                    crop_placed_to_frame(g_canvas, PLACED_LPIPS_FRAME, size=128)
+                    crop_placed_to_frame(g_canvas, PLACED_FRAME, size=128)
                 )
             )
         pred = torch.stack(pred_cells).unsqueeze(1).to(self.device)
         gt = torch.stack(gt_cells).unsqueeze(1).to(self.device)
-        return self.lpips(2 * pred - 1, 2 * gt - 1).mean()
+        return self.ssim(pred, gt)
 
     def visualize(self):
         batch = self.maker.random_val_batch(8)
