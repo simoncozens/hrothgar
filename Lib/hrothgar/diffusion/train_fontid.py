@@ -92,6 +92,7 @@ class FontIdTrainingLoop(TrainingLoop):
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
             rescaled_phi=train_args.rescaled_phi,
+            coord_conv=train_args.coord_conv,
         )
         config.save_sidecar(
             train_args.model_path,
@@ -519,6 +520,12 @@ if __name__ == "__main__":
         type=int,
         default=1024,
         help="Width of the family/style conditioning embeddings (decoupled from --dim)",
+    )
+    parser.add_argument(
+        "--coord-conv",
+        action="store_true",
+        help="Concatenate a [-1,1] (x,y) coordinate grid to the UNet input "
+        "(CoordConv) so convolutions can read absolute position",
     )
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--sampling-timesteps", type=int, default=50)

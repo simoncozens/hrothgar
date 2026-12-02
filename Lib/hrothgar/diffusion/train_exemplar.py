@@ -96,6 +96,7 @@ class ExemplarTrainingLoop(TrainingLoop):
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
             rescaled_phi=train_args.rescaled_phi,
+            coord_conv=train_args.coord_conv,
         )
         config.save_sidecar(
             train_args.model_path,
@@ -465,6 +466,12 @@ if __name__ == "__main__":
     parser.add_argument("--warmup-steps", type=int, default=2000)
     parser.add_argument("--geometry-weight", type=float, default=0.1)
     parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument(
+        "--coord-conv",
+        action="store_true",
+        help="Concatenate a [-1,1] (x,y) coordinate grid to the UNet input "
+        "(CoordConv) so convolutions can read absolute position",
+    )
     parser.add_argument("--context-dim", type=int, default=256)
     parser.add_argument("--style-out-res", type=int, default=8)
     parser.add_argument("--style-encoder-base-channels", type=int, default=64)

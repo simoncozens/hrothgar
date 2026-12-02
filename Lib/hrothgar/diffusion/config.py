@@ -165,6 +165,11 @@ class ExemplarDiffusionConfig:
     # 128, 64, 32, 16, so 8 never occurs; keep only the resolutions that exist.
     attn_resolutions: tuple[int, ...] = (16,)
 
+    # CoordConv: concatenate a ``[-1, 1]`` (x, y) coordinate grid to the input
+    # at ``init_conv`` (2 extra channels, near-zero cost) so convolutions can
+    # read absolute position (baseline, x-height, bilateral symmetry).
+    coord_conv: bool = False
+
     # Diffusion process.
     timesteps: int = 250
     sampling_timesteps: int | None = 50
@@ -254,6 +259,12 @@ class FontIdDiffusionConfig:
     # denoiser width.  Defaults to 2x the content (codepoint) embedding, which
     # stays at ``dim * 4``.
     style_emb_dim: int = 1024
+
+    # CoordConv: concatenate a ``[-1, 1]`` (x, y) coordinate grid to the input
+    # at ``init_conv`` (2 extra channels, near-zero cost) so convolutions are no
+    # longer translation-equivariant and can read absolute position (baseline,
+    # x-height, vertical stems, bilateral symmetry).
+    coord_conv: bool = False
 
     # Diffusion process.
     timesteps: int = 1000

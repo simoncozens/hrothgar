@@ -96,12 +96,14 @@ class FontIdConditionalUnet(nn.Module):
         num_codepoints: int,
         num_families: int,
         num_style_buckets: int = 2,
+        image_size: int = 128,
         dim_mults: tuple[int, ...] = (1, 2, 4, 8),
         channels: int = 1,
         attn_dim_head: int = 32,
         attn_heads: int = 4,
         style_emb_dim: int = 1024,
         self_condition: bool = False,
+        coord_conv: bool = False,
         geometry_std: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
@@ -120,11 +122,21 @@ class FontIdConditionalUnet(nn.Module):
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
+        self.coord_conv = coord_conv
 
         # With self-conditioning the denoiser also receives its own predicted
         # x0 from the previous step, concatenated channel-wise with x.
-        input_channels = channels * (2 if self_condition else 1)
+        # CoordConv additionally appends a ``[-1, 1]`` (x, y) coordinate grid so
+        # the convolutions can read absolute position (baseline, x-height,
+        # bilateral symmetry) instead of being translation-equivariant.
+        input_channels = channels * (2 if self_condition else 1) + (2 if coord_conv else 0)
         self.init_conv = nn.Conv2d(input_channels, dim, 7, padding=3)
+        if coord_conv:
+            coords = torch.linspace(-1.0, 1.0, image_size)
+            yy, xx = torch.meshgrid(coords, coords, indexing="ij")
+            self.register_buffer(
+                "coord_grid", torch.stack((xx, yy), dim=0).unsqueeze(0), persistent=False
+            )
 
         dims = [dim, *map(lambda m: dim * m, dim_mults)]
         in_out = list(zip(dims[:-1], dims[1:]))
@@ -354,6 +366,10 @@ class FontIdConditionalUnet(nn.Module):
         if self.self_condition:
             x_self_cond = default(x_self_cond, lambda: torch.zeros_like(x))
             x = torch.cat((x_self_cond, x), dim=1)
+
+        if self.coord_conv:
+            grid = self.coord_grid.expand(x.shape[0], -1, -1, -1).to(dtype=x.dtype)
+            x = torch.cat((x, grid), dim=1)
 
         x = self.init_conv(x)
         r = x.clone()
@@ -642,12 +658,14 @@ class FontIdDiffusionModel(SaveLoadModel):
             num_codepoints=config.num_codepoints,
             num_families=config.num_families,
             num_style_buckets=config.num_style_buckets,
+            image_size=config.image_size,
             dim_mults=config.dim_mults,
             channels=config.channels,
             attn_dim_head=config.attn_dim_head,
             attn_heads=config.attn_heads,
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
+            coord_conv=config.coord_conv,
             geometry_std=config.geometry_std,
         )
         self.diffusion = FontIdDiffusion(
