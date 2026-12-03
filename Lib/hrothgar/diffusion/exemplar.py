@@ -46,7 +46,6 @@ from random import random
 import torch
 import torch.nn.functional as F
 from denoising_diffusion_pytorch.classifier_free_guidance import (
-    Attention,
     Downsample,
     PreNorm,
     Residual,
@@ -187,10 +186,8 @@ class ExemplarConditionalUnet(nn.Module):
         dim_mults: tuple[int, ...] = (1, 2, 4, 8),
         channels: int = 1,
         attn_dim_head: int = 32,
-        attn_heads: int = 4,
-        attn_resolutions: tuple[int, ...] = (16,),
+        attn_resolutions: tuple[int, ...] = (16, 32),
         self_condition: bool = False,
-        full_attention: bool = False,
         geometry_std: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
@@ -205,7 +202,6 @@ class ExemplarConditionalUnet(nn.Module):
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
-        self.full_attention = full_attention
 
         input_channels = channels * (2 if self_condition else 1)
         self.init_conv = nn.Conv2d(input_channels, dim, 7, padding=3)
@@ -282,11 +278,7 @@ class ExemplarConditionalUnet(nn.Module):
                             Residual(
                                 PreNorm(
                                     dim_in,
-                                    SDPAAttention(dim_in, dim_head=attn_dim_head)
-                                    if full_attention
-                                    else Attention(
-                                        dim_in, heads=attn_heads, dim_head=attn_dim_head
-                                    ),
+                                    SDPAAttention(dim_in, dim_head=attn_dim_head),
                                 )
                             )
                             if has_attn
@@ -308,9 +300,7 @@ class ExemplarConditionalUnet(nn.Module):
         self.mid_attn = Residual(
             PreNorm(
                 mid_dim,
-                SDPAAttention(mid_dim, dim_head=attn_dim_head)
-                if full_attention
-                else Attention(mid_dim, heads=attn_heads, dim_head=attn_dim_head),
+                SDPAAttention(mid_dim, dim_head=attn_dim_head),
             )
         )
         self.mid_block2 = ResnetBlock(
@@ -341,13 +331,7 @@ class ExemplarConditionalUnet(nn.Module):
                             Residual(
                                 PreNorm(
                                     dim_out,
-                                    SDPAAttention(dim_out, dim_head=attn_dim_head)
-                                    if full_attention
-                                    else Attention(
-                                        dim_out,
-                                        heads=attn_heads,
-                                        dim_head=attn_dim_head,
-                                    ),
+                                    SDPAAttention(dim_out, dim_head=attn_dim_head),
                                 )
                             )
                             if has_attn
@@ -733,10 +717,8 @@ class ExemplarDiffusionModel(SaveLoadModel):
             dim_mults=config.dim_mults,
             channels=config.channels,
             attn_dim_head=config.attn_dim_head,
-            attn_heads=config.attn_heads,
             attn_resolutions=config.attn_resolutions,
             self_condition=config.self_condition,
-            full_attention=config.full_attention,
             geometry_std=config.geometry_std,
         )
         self.diffusion = ExemplarDiffusion(

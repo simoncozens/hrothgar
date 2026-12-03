@@ -158,16 +158,12 @@ class ExemplarDiffusionConfig:
     # Denoiser UNet.
     dim: int = 64
     dim_mults: tuple[int, ...] = (1, 2, 4, 8)
+    # SDPA attention head width; heads scale as dim // attn_dim_head (full width).
     attn_dim_head: int = 32
-    attn_heads: int = 4
-    # Full scaled-dot-product attention (SDPA) with QK-Norm and heads scaled by
-    # channel width (heads = dim // attn_dim_head), instead of the vendored
-    # narrow full attention.  Pair with attn_resolutions=(16, 32).  Off = current.
-    full_attention: bool = False
     # Feature-map resolutions (side length) where self-attention runs.  At
     # image_size=128 with dim_mults=(1,2,4,8) the stage resolutions are
     # 128, 64, 32, 16, so 8 never occurs; keep only the resolutions that exist.
-    attn_resolutions: tuple[int, ...] = (16,)
+    attn_resolutions: tuple[int, ...] = (16, 32)
 
     # Diffusion process.
     timesteps: int = 250
@@ -250,12 +246,8 @@ class FontIdDiffusionConfig:
     # Denoiser UNet.
     dim: int = 128
     dim_mults: tuple[int, ...] = (1, 2, 4, 8)
+    # SDPA attention head width; heads scale as dim // attn_dim_head (full width).
     attn_dim_head: int = 32
-    attn_heads: int = 4
-    # Full scaled-dot-product attention (SDPA) at 32×32 & 16×16 with QK-Norm
-    # and heads scaled by channel width (heads = dim // attn_dim_head), replacing
-    # the vendored LinearAttention / narrow full attention.  Off = current setup.
-    full_attention: bool = False
     # Width of the style conditioning embeddings (family / style bucket / italic
     # residual).  Decoupled from ``dim`` (and therefore from the time embedding
     # width ``dim * 4``) so style capacity can be tuned independently of the

@@ -28,9 +28,7 @@ from random import random
 import torch
 import torch.nn.functional as F
 from denoising_diffusion_pytorch.classifier_free_guidance import (
-    Attention,
     Downsample,
-    LinearAttention,
     PreNorm,
     Residual,
     ResnetBlock,
@@ -101,10 +99,8 @@ class FontIdConditionalUnet(nn.Module):
         dim_mults: tuple[int, ...] = (1, 2, 4, 8),
         channels: int = 1,
         attn_dim_head: int = 32,
-        attn_heads: int = 4,
         style_emb_dim: int = 1024,
         self_condition: bool = False,
-        full_attention: bool = False,
         geometry_std: tuple[float, ...] | None = None,
     ) -> None:
         super().__init__()
@@ -123,8 +119,6 @@ class FontIdConditionalUnet(nn.Module):
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
-        self.full_attention = full_attention
-        self.attn_heads = attn_heads
         self.attn_dim_head = attn_dim_head
 
         # With self-conditioning the denoiser also receives its own predicted
@@ -247,29 +241,19 @@ class FontIdConditionalUnet(nn.Module):
         self.final_conv = nn.Conv2d(dim, channels, 1)
 
     def _spatial_attention(self, dim: int, res: int) -> nn.Module:
-        """Attention for a down/up stage whose feature map is ``dim`` @ ``res``.
+        """Full SDPA attention at 32×32 and 16×16; conv-only elsewhere.
 
-        Default (``full_attention=False``) is the vendored ``LinearAttention`` at
-        every resolution.  ``full_attention=True`` replaces it with full SDPA
-        attention (QK-Norm + heads scaled by channel width) but only at 32×32 and
-        16×16, where global context can coordinate alignment; finer stages are
-        conv-only.
+        Global context at these two resolutions coordinates alignment (stem
+        straightness, arm height, bilateral symmetry).  Finer stages are conv-only
+        because their job is local detail, not long-range coordination.
         """
-        if self.full_attention:
-            if res not in (32, 16):
-                return nn.Identity()
-            fn = SDPAAttention(dim, dim_head=self.attn_dim_head)
-        else:
-            fn = LinearAttention(dim, heads=self.attn_heads, dim_head=self.attn_dim_head)
-        return Residual(PreNorm(dim, fn))
+        if res not in (32, 16):
+            return nn.Identity()
+        return Residual(PreNorm(dim, SDPAAttention(dim, dim_head=self.attn_dim_head)))
 
     def _mid_attention(self, dim: int) -> nn.Module:
-        """Attention for the mid block (always full attention)."""
-        if self.full_attention:
-            fn = SDPAAttention(dim, dim_head=self.attn_dim_head)
-        else:
-            fn = Attention(dim, heads=self.attn_heads, dim_head=self.attn_dim_head)
-        return Residual(PreNorm(dim, fn))
+        """Full SDPA attention at the mid block (the coarsest resolution)."""
+        return Residual(PreNorm(dim, SDPAAttention(dim, dim_head=self.attn_dim_head)))
 
     def _cond(
         self,
@@ -663,10 +647,8 @@ class FontIdDiffusionModel(SaveLoadModel):
             dim_mults=config.dim_mults,
             channels=config.channels,
             attn_dim_head=config.attn_dim_head,
-            attn_heads=config.attn_heads,
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
-            full_attention=config.full_attention,
             geometry_std=config.geometry_std,
         )
         self.diffusion = FontIdDiffusion(
