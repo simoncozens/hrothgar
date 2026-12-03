@@ -79,6 +79,7 @@ class FontIdTrainingLoop(TrainingLoop):
             num_families=maker.num_families,
             num_style_buckets=maker.num_style_buckets,
             dim=train_args.dim,
+            dim_mults=train_args.dim_mults,
             style_emb_dim=train_args.style_emb_dim,
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
@@ -513,6 +514,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument(
+        "--dim-mults",
+        type=str,
+        default="1,2,4,8",
+        help="Comma-separated UNet channel multipliers (VecFusion uses 1,2,3,4)",
+    )
+    parser.add_argument(
         "--style-emb-dim",
         type=int,
         default=1024,
@@ -588,6 +595,9 @@ if __name__ == "__main__":
 
     # Parse the optional stratum-fraction spec.
     args.subset_strata = _parse_strata(args.subset_strata)
+
+    # Parse the comma-separated dim_mults spec into a tuple of ints.
+    args.dim_mults = tuple(int(x) for x in args.dim_mults.split(","))
 
     loop = FontIdTrainingLoop(args)
     loop.train()

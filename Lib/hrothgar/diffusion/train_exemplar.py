@@ -84,6 +84,7 @@ class ExemplarTrainingLoop(TrainingLoop):
             num_evidence_glyphs=train_args.num_evidence_glyphs,
             memory_coupling_weight=train_args.memory_coupling_weight,
             dim=train_args.dim,
+            dim_mults=train_args.dim_mults,
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
             learning_rate=train_args.learning_rate,
@@ -463,6 +464,12 @@ if __name__ == "__main__":
     parser.add_argument("--warmup-steps", type=int, default=2000)
     parser.add_argument("--geometry-weight", type=float, default=0.1)
     parser.add_argument("--dim", type=int, default=128)
+    parser.add_argument(
+        "--dim-mults",
+        type=str,
+        default="1,2,4,8",
+        help="Comma-separated UNet channel multipliers (VecFusion uses 1,2,3,4)",
+    )
     parser.add_argument("--context-dim", type=int, default=256)
     parser.add_argument("--style-out-res", type=int, default=8)
     parser.add_argument("--style-encoder-base-channels", type=int, default=64)
@@ -531,6 +538,9 @@ if __name__ == "__main__":
     oversample_cps = [ord(c) for c in args.oversample_codepoints]
     args.oversample_codepoints = {cp: args.oversample_factor for cp in oversample_cps}
     args.subset_strata = _parse_strata(args.subset_strata)
+
+    # Parse the comma-separated dim_mults spec into a tuple of ints.
+    args.dim_mults = tuple(int(x) for x in args.dim_mults.split(","))
 
     loop = ExemplarTrainingLoop(args)
     loop.train()
