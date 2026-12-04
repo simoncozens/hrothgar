@@ -81,6 +81,7 @@ class FontIdTrainingLoop(TrainingLoop):
             dim=train_args.dim,
             dim_mults=train_args.dim_mults,
             style_emb_dim=train_args.style_emb_dim,
+            cond_mlp_hidden=train_args.cond_mlp_hidden,
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
             learning_rate=train_args.learning_rate,
@@ -524,6 +525,12 @@ if __name__ == "__main__":
         type=int,
         default=1024,
         help="Width of the family/style conditioning embeddings (decoupled from --dim)",
+    )
+    parser.add_argument(
+        "--cond-mlp-hidden",
+        type=int,
+        default=None,
+        help="Width of the shared conditioning projection (0/None = per-block MLP)",
     )
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--sampling-timesteps", type=int, default=50)

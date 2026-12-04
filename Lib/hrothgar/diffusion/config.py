@@ -164,6 +164,11 @@ class ExemplarDiffusionConfig:
     # image_size=128 with dim_mults=(1,2,4,8) the stage resolutions are
     # 128, 64, 32, 16, so 8 never occurs; keep only the resolutions that exist.
     attn_resolutions: tuple[int, ...] = (16, 32)
+    # Width of the shared conditioning projection.  When set (> 0), the full
+    # (time, class) conditioning is folded into this many dims once and each
+    # ResnetBlock's FiLM becomes a small expansion from it; None/0 = the default
+    # per-block ``Linear(time+class -> 2*dim_out)``.
+    cond_mlp_hidden: int | None = None
 
     # Diffusion process.
     timesteps: int = 250
@@ -254,6 +259,11 @@ class FontIdDiffusionConfig:
     # denoiser width.  Defaults to 2x the content (codepoint) embedding, which
     # stays at ``dim * 4``.
     style_emb_dim: int = 1024
+    # Width of the shared conditioning projection.  When set (> 0), the full
+    # (time, class) conditioning is folded into this many dims once and each
+    # ResnetBlock's FiLM becomes a small expansion from it; None/0 = the default
+    # per-block ``Linear(time+class -> 2*dim_out)``.
+    cond_mlp_hidden: int | None = None
 
     # Diffusion process.
     timesteps: int = 1000

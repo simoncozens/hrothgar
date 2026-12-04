@@ -189,6 +189,7 @@ class ExemplarConditionalUnet(nn.Module):
         attn_resolutions: tuple[int, ...] = (16, 32),
         self_condition: bool = False,
         geometry_std: tuple[float, ...] | None = None,
+        cond_mlp_hidden: int | None = None,
     ) -> None:
         super().__init__()
         if geometry_std is not None:
@@ -223,6 +224,15 @@ class ExemplarConditionalUnet(nn.Module):
         # same way fontid decouples its style embedding width.
         cond_dim = time_dim + context_dim
         self.cond_dim = cond_dim
+        # Shared conditioning projection (see fontid.FontIdConditionalUnet).
+        if cond_mlp_hidden is not None and cond_mlp_hidden > 0:
+            self.cond_proj = nn.Sequential(
+                nn.SiLU(), nn.Linear(time_dim + cond_dim, cond_mlp_hidden)
+            )
+            res_time_dim, res_class_dim = 0, cond_mlp_hidden
+        else:
+            self.cond_proj = None
+            res_time_dim, res_class_dim = time_dim, cond_dim
         # Learned null conditioning for classifier-free guidance: replaces the
         # whole (codepoint, style) conditioning on dropped samples.
         self.null_cond = nn.Parameter(torch.randn(cond_dim))
@@ -265,14 +275,14 @@ class ExemplarConditionalUnet(nn.Module):
                         ResnetBlock(
                             dim_in,
                             dim_in,
-                            time_emb_dim=time_dim,
-                            classes_emb_dim=cond_dim,
+                            time_emb_dim=res_time_dim,
+                            classes_emb_dim=res_class_dim,
                         ),
                         ResnetBlock(
                             dim_in,
                             dim_in,
-                            time_emb_dim=time_dim,
-                            classes_emb_dim=cond_dim,
+                            time_emb_dim=res_time_dim,
+                            classes_emb_dim=res_class_dim,
                         ),
                         (
                             Residual(
@@ -295,7 +305,7 @@ class ExemplarConditionalUnet(nn.Module):
 
         mid_dim = dims[-1]
         self.mid_block1 = ResnetBlock(
-            mid_dim, mid_dim, time_emb_dim=time_dim, classes_emb_dim=cond_dim
+            mid_dim, mid_dim, time_emb_dim=res_time_dim, classes_emb_dim=res_class_dim
         )
         self.mid_attn = Residual(
             PreNorm(
@@ -304,7 +314,7 @@ class ExemplarConditionalUnet(nn.Module):
             )
         )
         self.mid_block2 = ResnetBlock(
-            mid_dim, mid_dim, time_emb_dim=time_dim, classes_emb_dim=cond_dim
+            mid_dim, mid_dim, time_emb_dim=res_time_dim, classes_emb_dim=res_class_dim
         )
 
         self.ups = nn.ModuleList([])
@@ -318,14 +328,14 @@ class ExemplarConditionalUnet(nn.Module):
                         ResnetBlock(
                             dim_out + dim_in,
                             dim_out,
-                            time_emb_dim=time_dim,
-                            classes_emb_dim=cond_dim,
+                            time_emb_dim=res_time_dim,
+                            classes_emb_dim=res_class_dim,
                         ),
                         ResnetBlock(
                             dim_out + dim_in,
                             dim_out,
-                            time_emb_dim=time_dim,
-                            classes_emb_dim=cond_dim,
+                            time_emb_dim=res_time_dim,
+                            classes_emb_dim=res_class_dim,
                         ),
                         (
                             Residual(
@@ -347,7 +357,7 @@ class ExemplarConditionalUnet(nn.Module):
             )
 
         self.final_res_block = ResnetBlock(
-            dim * 2, dim, time_emb_dim=time_dim, classes_emb_dim=cond_dim
+            dim * 2, dim, time_emb_dim=res_time_dim, classes_emb_dim=res_class_dim
         )
         self.final_conv = nn.Conv2d(dim, channels, 1)
 
@@ -426,30 +436,35 @@ class ExemplarConditionalUnet(nn.Module):
 
         t = self.time_mlp(time)
         c = self._cond(codepoint, style, cond_drop=cond_drop)
+        if self.cond_proj is not None:
+            cond = self.cond_proj(torch.cat([t, c], dim=-1))
+            t_emb, c_emb = None, cond
+        else:
+            t_emb, c_emb = t, c
 
         h = []
         for block1, block2, attn, downsample in self.downs:
-            x = _checkpoint(block1, x, t, c)
+            x = _checkpoint(block1, x, t_emb, c_emb)
             h.append(x)
-            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(block2, x, t_emb, c_emb)
             x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
 
-        x = _checkpoint(self.mid_block1, x, t, c)
+        x = _checkpoint(self.mid_block1, x, t_emb, c_emb)
         x = _checkpoint(self.mid_attn, x)
-        x = _checkpoint(self.mid_block2, x, t, c)
+        x = _checkpoint(self.mid_block2, x, t_emb, c_emb)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
-            x = _checkpoint(block1, x, t, c)
+            x = _checkpoint(block1, x, t_emb, c_emb)
             x = torch.cat((x, h.pop()), dim=1)
-            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(block2, x, t_emb, c_emb)
             x = _checkpoint(attn, x)
             x = upsample(x)
 
         x = torch.cat((x, r), dim=1)
-        x = _checkpoint(self.final_res_block, x, t, c)
+        x = _checkpoint(self.final_res_block, x, t_emb, c_emb)
         return self.final_conv(x)
 
 
@@ -720,6 +735,7 @@ class ExemplarDiffusionModel(SaveLoadModel):
             attn_resolutions=config.attn_resolutions,
             self_condition=config.self_condition,
             geometry_std=config.geometry_std,
+            cond_mlp_hidden=config.cond_mlp_hidden,
         )
         self.diffusion = ExemplarDiffusion(
             unet,

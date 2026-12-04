@@ -85,6 +85,7 @@ class ExemplarTrainingLoop(TrainingLoop):
             memory_coupling_weight=train_args.memory_coupling_weight,
             dim=train_args.dim,
             dim_mults=train_args.dim_mults,
+            cond_mlp_hidden=train_args.cond_mlp_hidden,
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
             learning_rate=train_args.learning_rate,
@@ -469,6 +470,12 @@ if __name__ == "__main__":
         type=str,
         default="1,2,4,8",
         help="Comma-separated UNet channel multipliers (VecFusion uses 1,2,3,4)",
+    )
+    parser.add_argument(
+        "--cond-mlp-hidden",
+        type=int,
+        default=None,
+        help="Width of the shared conditioning projection (0/None = per-block MLP)",
     )
     parser.add_argument("--context-dim", type=int, default=256)
     parser.add_argument("--style-out-res", type=int, default=8)

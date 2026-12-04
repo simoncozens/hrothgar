@@ -102,6 +102,7 @@ class FontIdConditionalUnet(nn.Module):
         style_emb_dim: int = 1024,
         self_condition: bool = False,
         geometry_std: tuple[float, ...] | None = None,
+        cond_mlp_hidden: int | None = None,
     ) -> None:
         super().__init__()
         # Per-label standard deviations of the geometry labels, used to
@@ -153,6 +154,20 @@ class FontIdConditionalUnet(nn.Module):
         self.italic_family_emb = nn.Embedding(num_families, style_emb_dim)
         cond_dim = time_dim + style_emb_dim  # codepoint + style, concatenated
         self.cond_dim = cond_dim
+        # Shared conditioning projection.  When ``cond_mlp_hidden`` is set, the
+        # full (time, class) conditioning is folded into a compact vector once,
+        # and each ResnetBlock's FiLM becomes a small expansion from it.  This
+        # replaces ~20 duplicate ``Linear(time+class -> 2*dim_out)`` projections
+        # (which capacity analysis showed sitting at ~2-4% utilization) with one
+        # shared projection + a tiny per-block expansion.
+        if cond_mlp_hidden is not None and cond_mlp_hidden > 0:
+            self.cond_proj = nn.Sequential(
+                nn.SiLU(), nn.Linear(time_dim + cond_dim, cond_mlp_hidden)
+            )
+            res_time_dim, res_class_dim = 0, cond_mlp_hidden
+        else:
+            self.cond_proj = None
+            res_time_dim, res_class_dim = time_dim, cond_dim
         # Learned null conditioning for classifier-free guidance: replaces the
         # whole (codepoint, style) conditioning on dropped samples.
         self.null_cond = nn.Parameter(torch.randn(cond_dim))
@@ -189,7 +204,7 @@ class FontIdConditionalUnet(nn.Module):
         )
 
         resnet_block = lambda din, dout: ResnetBlock(
-            din, dout, time_emb_dim=time_dim, classes_emb_dim=cond_dim
+            din, dout, time_emb_dim=res_time_dim, classes_emb_dim=res_class_dim
         )
 
         self.downs = nn.ModuleList([])
@@ -361,30 +376,35 @@ class FontIdConditionalUnet(nn.Module):
 
         t = self.time_mlp(time)
         c = self._cond(codepoint, font_meta, cond_drop=cond_drop)
+        if self.cond_proj is not None:
+            cond = self.cond_proj(torch.cat([t, c], dim=-1))
+            t_emb, c_emb = None, cond
+        else:
+            t_emb, c_emb = t, c
 
         h = []
         for block1, block2, attn, downsample in self.downs:
-            x = _checkpoint(block1, x, t, c)
+            x = _checkpoint(block1, x, t_emb, c_emb)
             h.append(x)
-            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(block2, x, t_emb, c_emb)
             x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
 
-        x = _checkpoint(self.mid_block1, x, t, c)
+        x = _checkpoint(self.mid_block1, x, t_emb, c_emb)
         x = _checkpoint(self.mid_attn, x)
-        x = _checkpoint(self.mid_block2, x, t, c)
+        x = _checkpoint(self.mid_block2, x, t_emb, c_emb)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
-            x = _checkpoint(block1, x, t, c)
+            x = _checkpoint(block1, x, t_emb, c_emb)
             x = torch.cat((x, h.pop()), dim=1)
-            x = _checkpoint(block2, x, t, c)
+            x = _checkpoint(block2, x, t_emb, c_emb)
             x = _checkpoint(attn, x)
             x = upsample(x)
 
         x = torch.cat((x, r), dim=1)
-        x = _checkpoint(self.final_res_block, x, t, c)
+        x = _checkpoint(self.final_res_block, x, t_emb, c_emb)
         return self.final_conv(x)
 
 
@@ -650,6 +670,7 @@ class FontIdDiffusionModel(SaveLoadModel):
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
             geometry_std=config.geometry_std,
+            cond_mlp_hidden=config.cond_mlp_hidden,
         )
         self.diffusion = FontIdDiffusion(
             unet,
