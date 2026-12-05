@@ -61,6 +61,7 @@ class FontIdTrainingLoop(TrainingLoop):
             oversample_codepoints=train_args.oversample_codepoints,
             num_instances=train_args.num_instances,
             strata=train_args.subset_strata,
+            instance_strategy=train_args.instance_strategy,
             max_per_unit=train_args.max_per_unit,
             avg_instances=train_args.avg_instances,
             target_frac=train_args.target_frac,
@@ -447,6 +448,12 @@ if __name__ == "__main__":
         default="",
         help="Stratum fractions, e.g. "
         "'sans:0.25,serif:0.25,display:0.2,script:0.2,handwriting:0.1'",
+    )
+    parser.add_argument(
+        "--instance-strategy",
+        type=str,
+        default="default",
+        help="Unit-eligibility strategy (default | text_only)",
     )
     parser.add_argument(
         "--max-per-unit",

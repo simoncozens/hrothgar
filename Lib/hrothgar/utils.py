@@ -229,24 +229,32 @@ class TrainingLoop:
                 f"Model file {self.model_path} already exists, loading it before training."
             )
             self.model.load(self.model_path, device=self.device, strict=False)
-            self._load_train_state()
-            if self.ema is not None:
+            ema_restored = self._load_train_state()
+            if self.ema is not None and not ema_restored:
+                # Fallback for pre-``ema_model`` sidecars: no accumulated shadow
+                # on disk, so seed the shadow from the just-restored live model.
                 self.ema.sync_from(self.model)
 
     def _train_state_path(self) -> str:
         return str(self.model_path) + ".train_state"
 
-    def _load_train_state(self) -> None:
-        """Restore optimizer + step counters after a resume, if a sidecar exists.
+    def _load_train_state(self) -> bool:
+        """Restore optimizer, step counters and (if present) the EMA shadow.
 
         The model checkpoint stores only weights; without this, a resume creates a
         fresh optimizer (Adam re-accumulates its second-moment estimate → a
         several-thousand-step transient) and resets the step counter (which would
         restart any step-dependent loss schedule).
+
+        Returns True when the EMA shadow was restored from the sidecar, so the
+        caller can skip re-syncing it from the live model (which would discard the
+        accumulated EMA).  Sidecars written before the ``ema_model`` key was added
+        return False so the caller falls back to ``sync_from``.
         """
         path = Path(self._train_state_path())
         if not path.exists():
-            return
+            return False
+        restored_ema = False
         try:
             state = torch.load(path, map_location=self.device)
             if "live_model" in state:
@@ -257,12 +265,16 @@ class TrainingLoop:
             self.validation_metric = state.get(
                 "validation_metric", self.validation_metric
             )
+            if self.ema is not None and "ema_model" in state:
+                self.ema.model.load_state_dict(state["ema_model"], strict=False)
+                restored_ema = True
             print(f"Restored training state (step {self.global_step}) from {path}.")
         except Exception as exc:  # stale state after an architecture change
             print(
                 f"Could not restore training state ({exc}); "
                 "starting with a fresh optimizer and step counter."
             )
+        return restored_ema
 
     def must_stop(self):
         if self.target_steps is None:
@@ -281,19 +293,21 @@ class TrainingLoop:
                 self.ema.model.save(self.model_path)
             else:
                 self.model.save(self.model_path)
-            # Persist optimizer + step counters alongside the weights so a resume
-            # neither restarts Adam's second-moment accumulation (a multi-k-step
-            # transient) nor resets step-dependent loss schedules.
-            torch.save(
-                {
-                    "live_model": self.model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
-                    "global_step": self.global_step,
-                    "epoch": self.epoch,
-                    "validation_metric": self.validation_metric,
-                },
-                self._train_state_path(),
-            )
+
+        # Persist the training position (live model + optimizer + EMA shadow)
+        # every validation, not only on a new best.  Saving it only on best
+        # left the sidecar stale during overfitting, so a resume silently
+        # rewound both the live model and the EMA to the last-improvement step.
+        state = {
+            "live_model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "global_step": self.global_step,
+            "epoch": self.epoch,
+            "validation_metric": self.validation_metric,
+        }
+        if self.ema is not None:
+            state["ema_model"] = self.ema.model.state_dict()
+        torch.save(state, self._train_state_path())
         return bool(is_best)
 
     def post_train_step(self):

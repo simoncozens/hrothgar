@@ -41,7 +41,7 @@ import os
 import random
 import re
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,6 +89,71 @@ def _filter_usable_units(
         ):
             out.append(unit)
     return out
+
+
+# ---------------------------------------------------------------------------
+# Instance-selection strategies
+# ---------------------------------------------------------------------------
+#
+# ``--instance-strategy`` names one of these: a policy deciding which
+# ``(family, style)`` sampling units are eligible, plus the strata mix used to
+# balance them.  It is applied after the usable-font filter and before
+# stratified selection, so it changes the pool the sampler draws from.
+
+
+@dataclass(frozen=True)
+class InstanceStrategy:
+    """An instance-selection policy: a unit predicate + an optional strata mix.
+
+    ``strata`` overrides the sampler's default strata mix when set (``None``
+    keeps the default).  A strategy that removes whole strata must supply a
+    matching ``strata``, otherwise the default mix still reserves fraction for
+    the now-empty strata and the subset under-fills.
+    """
+
+    predicate: Callable[[Unit], bool]
+    strata: dict[str, float] | None = None
+
+
+def default_strategy(unit: Unit) -> bool:
+    """Keep every unit — the current behaviour (balanced text vs fancy)."""
+    return True
+
+
+def text_only_strategy(unit: Unit) -> bool:
+    """Keep text faces only: sans/serif, dropping script/handwriting.
+
+    ``bucket`` is METADATA-classification based (sans/serif are the text
+    strata; display/script/handwriting collapse to ``"fancy"``, mono/other are
+    their own strata and are excluded here).  The ``tag_category != "Script"``
+    check is belt-and-braces: a family whose METADATA says sans/serif but which
+    also carries a ``/Script/*`` tag > 0 (script or handwriting) is dropped.
+    """
+    if unit.bucket not in ("sans", "serif"):
+        return False
+    return unit.tag_category != "Script"
+
+
+INSTANCE_STRATEGIES: dict[str, InstanceStrategy] = {
+    "default": InstanceStrategy(default_strategy, None),
+    "text_only": InstanceStrategy(
+        text_only_strategy, {"sans": 0.5, "serif": 0.5}
+    ),
+}
+
+
+def resolve_instance_strategy(
+    strategy: str | InstanceStrategy,
+) -> InstanceStrategy:
+    """Resolve an instance strategy from a registry name or an instance."""
+    if isinstance(strategy, InstanceStrategy):
+        return strategy
+    if strategy not in INSTANCE_STRATEGIES:
+        raise ValueError(
+            f"unknown instance strategy {strategy!r}; "
+            f"choose from {sorted(INSTANCE_STRATEGIES)}"
+        )
+    return INSTANCE_STRATEGIES[strategy]
 
 
 class RupeeFontSampler(StratifiedFontSampler):
@@ -245,6 +310,7 @@ class FontIdDatasetMaker:
         oversample_codepoints: dict[int, int] | None = None,
         num_instances: int,
         strata: dict[str, float] | None = None,
+        instance_strategy: str | InstanceStrategy = "default",
         max_per_unit: int = 3,
         avg_instances: float = 1.6,
         target_frac: float = 0.7,
@@ -285,6 +351,8 @@ class FontIdDatasetMaker:
         font_metadata = load_default_or_none()
         if font_metadata is not None:
             units = _filter_usable_units(units, font_metadata)
+        strategy = resolve_instance_strategy(instance_strategy)
+        units = [u for u in units if strategy.predicate(u)]
         if num_instances <= 0:
             raise ValueError(
                 "num_instances must be a positive integer (the stratified "
@@ -294,7 +362,7 @@ class FontIdDatasetMaker:
         selected, self.subset_report = sampler.select_subset(
             units,
             num_instances,
-            strata or None,  # empty dict -> the sampler's default strata mix
+            strata or strategy.strata,  # empty dict -> strategy default
             max_per_unit=max_per_unit,
             avg_instances=avg_instances,
             target_frac=target_frac,
@@ -534,6 +602,11 @@ def main() -> None:
         help="override, e.g. 'sans:0.25,serif:0.25,display:0.2,"
         "script:0.2,handwriting:0.1'",
     )
+    parser.add_argument(
+        "--instance-strategy",
+        default="default",
+        help="unit-eligibility strategy: " + ", ".join(sorted(INSTANCE_STRATEGIES)),
+    )
     parser.add_argument("--max-per-unit", type=int, default=3)
     parser.add_argument("--avg-instances", type=float, default=1.6)
     parser.add_argument("--target-frac", type=float, default=0.7)
@@ -560,7 +633,9 @@ def main() -> None:
     sampler = RupeeFontSampler()
     needed = set(LATIN_KERNEL) | {RUPEE}
     units = load_or_build_units(args.repo, needed, args.cache, args.rebuild_cache)
-    strata_fracs = parse_strata(args.strata)
+    strategy = resolve_instance_strategy(args.instance_strategy)
+    units = [u for u in units if strategy.predicate(u)]
+    strata_fracs = parse_strata(args.strata) if args.strata else strategy.strata
     _, rep = sampler.select_subset(
         units,
         args.num_instances,
