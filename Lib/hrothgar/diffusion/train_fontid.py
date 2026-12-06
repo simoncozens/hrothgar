@@ -33,6 +33,76 @@ from hrothgar.utils import (
 )
 
 
+# --- validation-metric helpers -------------------------------------------
+
+# Ink is dark (near 0) on white (near 1); this is the shared threshold in
+# hrothgar.render, halving the [0, 1] coverage range.
+_INK_THRESHOLD = 0.5
+# torchmetrics SSIM convolves an 11x11 Gaussian window, so a crop smaller than
+# this must be padded (with paper) before it can be scored.
+_SSIM_WINDOW = 11
+
+
+def _ink_mask(img: torch.Tensor) -> torch.Tensor:
+    """Ink pixels of a ``(H, W)`` image in ``[0, 1]`` (dark = ink)."""
+    return img < _INK_THRESHOLD
+
+
+def _tight_bbox(mask: torch.Tensor) -> tuple[int, int, int, int] | None:
+    """Tight ``(y0, x0, y1, x1)`` of the ``True`` pixels, or ``None`` if empty."""
+    rows = mask.any(dim=1)
+    cols = mask.any(dim=0)
+    if not rows.any():
+        return None
+    ys = rows.nonzero().flatten()
+    xs = cols.nonzero().flatten()
+    return (int(ys[0]), int(xs[0]), int(ys[-1]) + 1, int(xs[-1]) + 1)
+
+
+def _bbox_iou(
+    a: tuple[int, int, int, int] | None,
+    b: tuple[int, int, int, int] | None,
+) -> float:
+    """IoU of two ``(y0, x0, y1, x1)`` boxes; ``None`` (empty) scores 0."""
+    if a is None or b is None:
+        return 0.0
+    y0, x0 = max(a[0], b[0]), max(a[1], b[1])
+    y1, x1 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0, y1 - y0) * max(0, x1 - x0)
+    area_a = (a[2] - a[0]) * (a[3] - a[1])
+    area_b = (b[2] - b[0]) * (b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _shape_metrics(
+    rec: torch.Tensor,
+    gt: torch.Tensor,
+    gt_mask: torch.Tensor,
+    ssim,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(L1, SSIM)`` of ``rec`` vs ``gt`` inside the GT ink region only.
+
+    Crops both to the GT ink bbox at native resolution (no stretch), so layout
+    — position, size, aspect — stays in :func:`_bbox_iou` and only the ink's
+    internal structure is scored here.  Background agreement therefore cannot
+    inflate the number.  A blank GT (no ink) degenerates to the full frame.
+    """
+    bbox = _tight_bbox(gt_mask)
+    if bbox is None:
+        return F.l1_loss(rec, gt), ssim(rec[None, None], gt[None, None])
+    y0, x0, y1, x1 = bbox
+    rec = rec[y0:y1, x0:x1]
+    gt = gt[y0:y1, x0:x1]
+    h, w = rec.shape
+    ph, pw = max(0, _SSIM_WINDOW - h), max(0, _SSIM_WINDOW - w)
+    if ph or pw:
+        # Pad with paper so the crop meets torchmetrics' 11x11 window floor.
+        rec = F.pad(rec, (0, pw, 0, ph), value=1.0)
+        gt = F.pad(gt, (0, pw, 0, ph), value=1.0)
+    return F.l1_loss(rec, gt), ssim(rec[None, None], gt[None, None])
+
+
 class FontIdTrainingLoop(TrainingLoop):
     """Factorized font-ID diffusion training loop."""
 
@@ -160,6 +230,7 @@ class FontIdTrainingLoop(TrainingLoop):
         self.model.eval()
         with torch.no_grad():
             l1s, ssims = [], []
+            bbox_ious, l1_shapes, ssim_shapes, blanks = [], [], [], []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
                 codepoints = batch["codepoints"].to(self.device)
                 font_meta = batch["font_meta"].to(self.device)
@@ -172,10 +243,32 @@ class FontIdTrainingLoop(TrainingLoop):
                 l1s.append(F.l1_loss(recs, gts))
                 ssims.append(self.ssim(recs, gts))
 
+                # Per-image layout (ink-bbox IoU) and shape (crop-to-ink)
+                # metrics, so background agreement can't mask overfitting.
+                for rec, gt in zip(recs, gts):
+                    rec, gt = rec[0], gt[0]  # (H, W)
+                    gt_mask = _ink_mask(gt)
+                    pred_mask = _ink_mask(rec)
+                    blanks.append((~pred_mask.any()).float().item())
+                    bbox_ious.append(
+                        _bbox_iou(_tight_bbox(gt_mask), _tight_bbox(pred_mask))
+                    )
+                    l1_shape, ssim_shape = _shape_metrics(rec, gt, gt_mask, self.ssim)
+                    l1_shapes.append(l1_shape)
+                    ssim_shapes.append(ssim_shape)
+
             l1 = torch.stack(l1s).mean()
             ssim = torch.stack(ssims).mean()
+            bbox_iou = torch.tensor(bbox_ious).mean()
+            l1_shape = torch.stack(l1_shapes).mean()
+            ssim_shape = torch.stack(ssim_shapes).mean()
+            blank_rate = torch.tensor(blanks).mean()
             self.write_scalar("Validation/L1", l1)
-            self.write_scalar("Validation/SSIM", ssim)
+            self.write_scalar("Validation/SSIM_placed", ssim)
+            self.write_scalar("Validation/bbox_iou", bbox_iou)
+            self.write_scalar("Validation/L1_shape", l1_shape)
+            self.write_scalar("Validation/SSIM_shape", ssim_shape)
+            self.write_scalar("Validation/blank_rate", blank_rate)
             self.writer.add_scalar(
                 "LearningRate",
                 self.optimizer.param_groups[0]["lr"],
