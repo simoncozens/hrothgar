@@ -45,12 +45,7 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from hrothgar.diffusion.attention import SDPAAttention
-from hrothgar.diffusion.config import GEOMETRY_SNR_GAMMA, FontIdDiffusionConfig
-from hrothgar.render import (
-    DESCENDER_SNAP_EPSILON,
-    GEOMETRY_NAMES,
-    GEOMETRY_SPEC,
-)
+from hrothgar.diffusion.config import FontIdDiffusionConfig
 from hrothgar.utils import SaveLoadModel
 
 
@@ -66,19 +61,6 @@ def _checkpoint(fn, *args):
     if GRADIENT_CHECKPOINTING:
         return checkpoint(fn, *args, use_reentrant=False)
     return fn(*args)
-
-
-def _apply_activation(raw: torch.Tensor, activation: str) -> torch.Tensor:
-    """Apply the geometry head's per-output activation."""
-    return torch.sigmoid(raw) if activation == "sigmoid" else torch.tanh(raw)
-
-
-def _decode_geometry(raw: torch.Tensor) -> torch.Tensor:
-    """Decode ``(B, 5)`` raw head logits to em-unit geometry values."""
-    cols = []
-    for i, (_, activation, scale) in enumerate(GEOMETRY_SPEC):
-        cols.append(_apply_activation(raw[:, i], activation) * scale)
-    return torch.stack(cols, dim=1)
 
 
 class FontIdConditionalUnet(nn.Module):
@@ -101,22 +83,9 @@ class FontIdConditionalUnet(nn.Module):
         attn_dim_head: int = 32,
         style_emb_dim: int = 1024,
         self_condition: bool = False,
-        geometry_std: tuple[float, ...] | None = None,
         cond_mlp_hidden: int | None = None,
     ) -> None:
         super().__init__()
-        # Per-label standard deviations of the geometry labels, used to
-        # normalise the geometry loss so each label contributes equally
-        # regardless of its natural magnitude (e.g. scale_x ~1.5 vs descender
-        # depth ~0.01).  None = raw MSE.
-        if geometry_std is not None:
-            self.register_buffer(
-                "geometry_std", torch.tensor(geometry_std, dtype=torch.float32)
-            )
-        else:
-            self.register_buffer(
-                "geometry_std", torch.ones(len(GEOMETRY_SPEC), dtype=torch.float32)
-            )
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
@@ -171,37 +140,6 @@ class FontIdConditionalUnet(nn.Module):
         # Learned null conditioning for classifier-free guidance: replaces the
         # whole (codepoint, style) conditioning on dropped samples.
         self.null_cond = nn.Parameter(torch.randn(cond_dim))
-        # A glyph encoder condenses the *specific* generated glyph (the one the
-        # denoiser actually produced) into a low-dimensional "mode" vector, so
-        # the geometry head can answer "what bbox/advance does THIS glyph need
-        # in this font?" rather than trying to guess the construction from the
-        # conditioning alone.  The glyph image is the crop-to-ink normalized
-        # rendering in [0, 1], so its aspect ratio / em extent are *not* in the
-        # image — those magnitudes still come from the font conditioning; the
-        # mode vector only disambiguates which construction was drawn.
-        self.mode_dim = time_dim
-        self.glyph_encoder = nn.Sequential(
-            nn.Conv2d(channels, 32, 3, stride=2, padding=1),
-            nn.GELU(),
-            nn.Conv2d(32, 64, 3, stride=2, padding=1),
-            nn.GELU(),
-            nn.Conv2d(64, 128, 3, stride=2, padding=1),
-            nn.GELU(),
-            nn.AdaptiveAvgPool2d(1),
-            nn.Flatten(),
-            nn.Linear(128, self.mode_dim),
-            nn.GELU(),
-            nn.Linear(self.mode_dim, self.mode_dim),
-        )
-        # Per-(codepoint, font, glyph-mode) geometry regression head: predicts
-        # the five em-unit labels (scale_x, scale_y, left_sidebearing,
-        # descender_depth, advance) needed to place the generated glyph back on
-        # the baseline.
-        self.geometry_head = nn.Sequential(
-            nn.Linear(cond_dim + self.mode_dim, time_dim),
-            nn.GELU(),
-            nn.Linear(time_dim, len(GEOMETRY_SPEC)),
-        )
 
         resnet_block = lambda din, dout: ResnetBlock(
             din, dout, time_emb_dim=res_time_dim, classes_emb_dim=res_class_dim
@@ -298,65 +236,6 @@ class FontIdConditionalUnet(nn.Module):
         if cond_drop is not None:
             c = torch.where(cond_drop.unsqueeze(-1), self.null_cond, c)
         return c
-
-    def predict_geometry(
-        self,
-        codepoint: torch.Tensor,
-        font_meta: torch.Tensor,
-        glyph: torch.Tensor,
-        snap: bool = True,
-    ) -> torch.Tensor:
-        """Predict the five geometry labels (em units) for ``glyph``.
-
-        ``glyph`` is the crop-to-ink normalized glyph ``(B, 1, H, W)`` in
-        ``[0, 1]`` — either the generated glyph at inference, or the ground-truth
-        glyph during training.  The font conditioning supplies the em-scale
-        conventions; the glyph disambiguates which construction was drawn.
-
-        ``snap`` rounds predicted descender depths within
-        :data:`~hrothgar.render.DESCENDER_SNAP_EPSILON` of zero to
-        exactly zero, so text faces achieve absolute baseline alignment.  It is
-        on by default for inference and off for the training loss.
-        """
-        cond = self._cond(codepoint, font_meta)  # (B, cond_dim)
-        mode = self.glyph_encoder(glyph)  # (B, mode_dim)
-        raw = self.geometry_head(torch.cat([cond, mode], dim=-1))
-        out = _decode_geometry(raw)  # (B, 5) em units
-        if snap:
-            idx = GEOMETRY_NAMES.index("descender_depth")
-            dd = out[:, idx : idx + 1]
-            snapped = torch.where(
-                torch.abs(dd) < DESCENDER_SNAP_EPSILON, torch.zeros_like(dd), dd
-            )
-            out = torch.cat([out[:, :idx], snapped, out[:, idx + 1 :]], dim=1)
-        return out
-
-    def geometry_loss(
-        self,
-        codepoint: torch.Tensor,
-        font_meta: torch.Tensor,
-        glyph: torch.Tensor,
-        gt_geometry: torch.Tensor,
-        weight: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Per-label variance-normalised MSE in em units.
-
-        ``gt_geometry`` is ``(B, 5)`` in em units.  Each label's squared error
-        is divided by its dataset standard deviation (``self.geometry_std``) so a
-        tiny label like descender depth is optimised as eagerly as scale_x /
-        advance.  The prediction is *un*snapped here so the model trains on the
-        continuous target (snapping is an inference-only post-process).
-
-        ``weight`` optionally downweights noisy samples (``(B,)`` in ``[0, 1]``);
-        the trainer passes an SNR-based weight so high-noise ``x0_pred`` steps do
-        not corrupt the geometry head's gradient.
-        """
-        pred = self.predict_geometry(codepoint, font_meta, glyph, snap=False)
-        se = (pred - gt_geometry) ** 2  # (B, 5)
-        per_sample = (se / self.geometry_std.square()).mean(dim=1)  # (B,)
-        if weight is not None:
-            return (per_sample * weight).mean()
-        return per_sample.mean()
 
     def forward(
         self,
@@ -484,31 +363,8 @@ class FontIdDiffusion(nn.Module):
             - extract(self.sqrt_recipm1_alphas_cumprod, t, x_t.shape) * noise
         )
 
-    def geometry_weight(self, t: torch.Tensor) -> torch.Tensor:
-        """SNR-based weight for the x0-space geometry loss, ``(B,)`` in ``[0, 1]``.
-
-        The geometry head trains on the denoiser's own ``x0_pred``, which is only
-        a meaningful reconstruction at low noise levels; at high ``t`` it is a
-        noisy blur (the ``sqrt(1/alpha_cumprod - 1)`` amplification).  Weighting
-        by ``min(SNR, gamma) / gamma`` concentrates the geometry gradient on the
-        steps where ``x0_pred`` is actually legible.
-        """
-        snr = self.alphas_cumprod[t] / (1.0 - self.alphas_cumprod[t])
-        gamma = self.min_snr_gamma if (self.min_snr_gamma or 0) > 0 else GEOMETRY_SNR_GAMMA
-        return snr.clamp(max=gamma) / gamma
-
     def p_losses(self, x_start, t, codepoint, font_meta, noise=None):
-        """Return just the diffusion loss (convenience over :meth:`p_losses_with_x0`)."""
-        return self.p_losses_with_x0(x_start, t, codepoint, font_meta, noise)[0]
-
-    def p_losses_with_x0(self, x_start, t, codepoint, font_meta, noise=None):
-        """Return ``(diffusion_loss, predicted_x0)``.
-
-        ``predicted_x0`` is the denoiser's own reconstruction of the glyph (in
-        ``[0, 1]``, detached) — the glyph the model is actually producing at this
-        noise level.  The geometry head trains on this (not the ground-truth
-        glyph) so it sees the same distribution at training and sampling time.
-        """
+        """Return the diffusion loss for one training batch."""
         noise = default(noise, lambda: torch.randn_like(x_start))
         x = self.q_sample(x_start, t, noise)
 
@@ -535,7 +391,6 @@ class FontIdDiffusion(nn.Module):
         pred = self.model(
             x, t, codepoint, font_meta, x_self_cond=x_self_cond, cond_drop=cond_drop
         )
-        x0_pred = self.predict_start_from_noise(x, t, pred).detach()
 
         if self.min_snr_gamma is None or self.min_snr_gamma <= 0:
             loss = F.mse_loss(pred, noise)
@@ -552,12 +407,9 @@ class FontIdDiffusion(nn.Module):
             weight = snr.clamp(max=self.min_snr_gamma) / snr
             loss = (loss * weight).mean()
 
-        return loss, unnormalize_to_zero_to_one(x0_pred).clamp(0.0, 1.0), t
+        return loss
 
     def forward(self, img, codepoint, font_meta, times=None):
-        return self.forward_with_x0(img, codepoint, font_meta, times)[0]
-
-    def forward_with_x0(self, img, codepoint, font_meta, times=None):
         b = img.shape[0]
         img = normalize_to_neg_one_to_one(img)
         times = default(
@@ -566,7 +418,7 @@ class FontIdDiffusion(nn.Module):
                 0, self.num_timesteps, (b,), device=img.device
             ).long(),
         )
-        return self.p_losses_with_x0(img, times, codepoint, font_meta)
+        return self.p_losses(img, times, codepoint, font_meta)
 
     @torch.no_grad()
     def sample(self, codepoint, font_meta):
@@ -669,7 +521,6 @@ class FontIdDiffusionModel(SaveLoadModel):
             attn_dim_head=config.attn_dim_head,
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
-            geometry_std=config.geometry_std,
             cond_mlp_hidden=config.cond_mlp_hidden,
         )
         self.diffusion = FontIdDiffusion(
@@ -691,45 +542,9 @@ class FontIdDiffusionModel(SaveLoadModel):
     ) -> torch.Tensor:
         return self.diffusion(img, codepoint, font_meta)
 
-    def forward_with_x0(
-        self, img: torch.Tensor, codepoint: torch.Tensor, font_meta: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return ``(diffusion_loss, predicted_x0, t)`` for one training batch.
-
-        ``predicted_x0`` is the denoiser's own reconstruction (in ``[0, 1]``,
-        detached) and is the input the geometry head should train on.  ``t`` is
-        the sampled timestep, used to SNR-weight the geometry loss.
-        """
-        return self.diffusion.forward_with_x0(img, codepoint, font_meta)
-
     @torch.no_grad()
     def sample(self, codepoint: torch.Tensor, font_meta: torch.Tensor) -> torch.Tensor:
         return self.diffusion.sample(codepoint, font_meta)
-
-    def predict_geometry(
-        self,
-        codepoint: torch.Tensor,
-        font_meta: torch.Tensor,
-        glyph: torch.Tensor,
-        snap: bool = True,
-    ) -> torch.Tensor:
-        """Predict the five geometry labels (em units) for ``glyph``."""
-        return self.diffusion.model.predict_geometry(
-            codepoint, font_meta, glyph, snap=snap
-        )
-
-    def geometry_loss(
-        self,
-        codepoint: torch.Tensor,
-        font_meta: torch.Tensor,
-        glyph: torch.Tensor,
-        gt_geometry: torch.Tensor,
-        weight: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        """Per-value MSE in em units between predicted and target geometry labels."""
-        return self.diffusion.model.geometry_loss(
-            codepoint, font_meta, glyph, gt_geometry, weight=weight
-        )
 
 
 def build_fontid_model(config: FontIdDiffusionConfig) -> FontIdDiffusionModel:

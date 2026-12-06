@@ -14,7 +14,6 @@ import random
 from contextlib import nullcontext
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision
@@ -23,14 +22,7 @@ from torchmetrics.image import StructuralSimilarityIndexMeasure
 from hrothgar.diffusion.config import FontIdDiffusionConfig
 from hrothgar.diffusion.dataset_fontid import FontIdDatasetMaker
 from hrothgar.diffusion.fontid import build_fontid_model
-from hrothgar.render import (
-    GEOMETRY_NAMES,
-    NORMALIZED,
-    Frame,
-    crop_placed_to_frame,
-    place_glyph,
-    render,
-)
+from hrothgar.render import render
 from hrothgar.utils import (
     EMA,
     EMA_DECAY,
@@ -39,12 +31,6 @@ from hrothgar.utils import (
     load_cli_defaults,
     optimizer_param_groups,
 )
-
-
-# Tight frame for the placed-back metric: the glyph region (not the full 2em
-# placement canvas), so the metric is sensitive to shape + scale/position rather
-# than being swamped by the identical white background.
-PLACED_FRAME = Frame(-0.2, 1.2, -0.2, 1.2)
 
 
 class FontIdTrainingLoop(TrainingLoop):
@@ -88,8 +74,6 @@ class FontIdTrainingLoop(TrainingLoop):
             learning_rate=train_args.learning_rate,
             weight_decay=train_args.weight_decay,
             warmup_steps=train_args.warmup_steps,
-            geometry_loss_weight=train_args.geometry_weight,
-            geometry_std=maker.geometry_std,
             min_snr_gamma=train_args.min_snr_gamma,
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
@@ -112,7 +96,6 @@ class FontIdTrainingLoop(TrainingLoop):
 
         self.model = build_fontid_model(config).to(self.device)
         self.ema = EMA(self.model, decay=EMA_DECAY)
-        self.geometry_weight = train_args.geometry_weight
         self.base_lr = train_args.learning_rate
         self.warmup_steps = train_args.warmup_steps
         self.optimizer = torch.optim.AdamW(
@@ -140,7 +123,7 @@ class FontIdTrainingLoop(TrainingLoop):
         self.validation_every = train_args.validation_every
         self.validation_batches = train_args.validation_batches
         self.num_epochs = (self.target_steps // max(len(self.train_loader), 1)) + 1
-        self.validation_direction = "higher"  # maximize held-out placed SSIM
+        self.validation_direction = "higher"  # maximize held-out frame SSIM
 
     def _autocast_context(self):
         if not self.use_amp:
@@ -163,21 +146,11 @@ class FontIdTrainingLoop(TrainingLoop):
         images = batch["images"].to(self.device)
         codepoints = batch["codepoints"].to(self.device)
         font_meta = batch["font_meta"].to(self.device)
-        geometry = batch["geometry"].to(self.device)
 
         with self._autocast_context():
-            diffusion_loss, x0_pred, t = self.model.forward_with_x0(
-                images, codepoints, font_meta
-            )
-            geometry_loss = self.model.geometry_loss(
-                codepoints, font_meta, x0_pred, geometry,
-                weight=self.model.diffusion.geometry_weight(t),
-            )
-            loss = diffusion_loss + self.geometry_weight * geometry_loss
+            loss = self.model(images, codepoints, font_meta)
         return loss, {
             "loss": loss.detach().float(),
-            "diffusion": diffusion_loss.detach().float(),
-            "geometry": geometry_loss.detach().float(),
         }
 
     def post_train_step(self):
@@ -187,29 +160,17 @@ class FontIdTrainingLoop(TrainingLoop):
         self.model.eval()
         with torch.no_grad():
             l1s, ssims = [], []
-            geo_mses, geo_per_value = [], []
-            placed_ssims = []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
                 codepoints = batch["codepoints"].to(self.device)
                 font_meta = batch["font_meta"].to(self.device)
                 gts = batch["images"].to(self.device).float()
-                geometry = batch["geometry"].to(self.device).float()
 
                 with self._autocast_context():
                     recs = self.ema.model.sample(codepoints, font_meta)
-                    pred_geometry = self.ema.model.predict_geometry(
-                        codepoints, font_meta, recs
-                    )
                 # Metrics in fp32 (SSIM is precision-sensitive).
                 recs = recs.float().clamp(0.0, 1.0)
-                pred_geometry = pred_geometry.float()
                 l1s.append(F.l1_loss(recs, gts))
                 ssims.append(self.ssim(recs, gts))
-                geo_mses.append(F.mse_loss(pred_geometry, geometry))
-                geo_per_value.append(((pred_geometry - geometry) ** 2).mean(0))
-                placed_ssims.append(
-                    self._placed_ssim(recs, gts, pred_geometry, geometry)
-                )
 
             l1 = torch.stack(l1s).mean()
             ssim = torch.stack(ssims).mean()
@@ -221,53 +182,13 @@ class FontIdTrainingLoop(TrainingLoop):
                 self.global_step,
             )
 
-            geometry_mse = torch.stack(geo_mses).mean()
-            self.write_scalar("Validation/geometry_mse", geometry_mse)
-            per_value = torch.stack(geo_per_value).mean(0)
-            for name, value in zip(GEOMETRY_NAMES, per_value):
-                self.write_scalar(f"Validation/geometry_{name}", value)
-
-            # Checkpoint on the *placed-back* glyph (shape + placement), not the
-            # crop-to-ink square: that is the artifact inference actually ships.
-            placed_ssim = torch.stack(placed_ssims).mean()
-            self.write_scalar("Validation/SSIM_placed", placed_ssim)
-            self.checkpoint_if_best(placed_ssim)
+            # Both GT and generated glyphs are already in the same per-font
+            # frame, so there's no separate placement step — checkpoint on the
+            # frame SSIM directly.
+            self.checkpoint_if_best(ssim)
             self.visualize()
 
         self.model.train()
-
-    def _placed_ssim(self, recs, gts, pred_geometry, geometry) -> torch.Tensor:
-        """SSIM between glyphs placed back on the baseline (pred vs GT geometry).
-
-        Places each glyph, then re-frames both into a tight frame so the glyph
-        (not the mostly-white 2em canvas) fills the image.  This penalises
-        scale/position/advance errors in addition to shape.  SSIM (rather than
-        LPIPS) is used because it is non-negative and grayscale-appropriate:
-        LPIPS's VGG features are out-of-distribution for glyphs and can go
-        negative, which breaks ``lower is better`` checkpointing.
-        """
-        recs_np = recs.detach().cpu().numpy()[:, 0]
-        gts_np = gts.detach().cpu().numpy()[:, 0]
-        pred_geo = pred_geometry.detach().cpu().numpy()
-        gt_geo = geometry.detach().cpu().numpy()
-
-        pred_cells, gt_cells = [], []
-        for rec, gt, pg, gg in zip(recs_np, gts_np, pred_geo, gt_geo):
-            p_canvas, _, _, _ = place_glyph(rec, pg.tolist())
-            g_canvas, _, _, _ = place_glyph(gt, gg.tolist())
-            pred_cells.append(
-                torch.from_numpy(
-                    crop_placed_to_frame(p_canvas, PLACED_FRAME, size=128)
-                )
-            )
-            gt_cells.append(
-                torch.from_numpy(
-                    crop_placed_to_frame(g_canvas, PLACED_FRAME, size=128)
-                )
-            )
-        pred = torch.stack(pred_cells).unsqueeze(1).to(self.device)
-        gt = torch.stack(gt_cells).unsqueeze(1).to(self.device)
-        return self.ssim(pred, gt)
 
     def visualize(self):
         batch = self.maker.random_val_batch(8)
@@ -276,15 +197,10 @@ class FontIdTrainingLoop(TrainingLoop):
         instance_ids = batch["instance_ids"][:n].to(self.device)
         font_meta = batch["font_meta"][:n].to(self.device)
         gts = batch["images"][:n].to(self.device).float()
-        geometry = batch["geometry"][:n]  # (n, 5) GT geometry (CPU)
 
         with torch.no_grad(), self._autocast_context():
             recs = self.ema.model.sample(codepoints, font_meta)
-            pred_geometry = self.ema.model.predict_geometry(
-                codepoints, font_meta, recs
-            )
         recs = recs.float().clamp(0.0, 1.0)
-        pred_geometry = pred_geometry.float()
 
         # A second codepoint from each instance, as a style reference for the
         # eye, plus the (family, weight, style) identity of each row.
@@ -300,7 +216,7 @@ class FontIdTrainingLoop(TrainingLoop):
                 codepoint=ref_cp,
                 size=self.maker.image_size,
                 axis_position=inst.axis_position,
-                frame=NORMALIZED,
+                frame=inst.frame,
             )
             refs.append(ref_img.unsqueeze(0))
             text_lines.append(
@@ -319,46 +235,6 @@ class FontIdTrainingLoop(TrainingLoop):
         self.writer.add_text(
             "Validation/pairs", "\n".join(text_lines), self.global_step
         )
-
-        self._geometry_montage(gts, recs, geometry, pred_geometry, n)
-
-    def _geometry_montage(self, gts, recs, geometry, pred_geometry, n):
-        """Denormalize each glyph with its geometry and place it on the baseline.
-
-        Top row: GT images placed with GT geometry.  Bottom row: predicted images
-        placed with predicted geometry.  Blue lines mark the X origin (vertical)
-        and baseline (horizontal); a green line marks the advance width.
-        """
-        gts_np = gts.cpu().numpy()[:, 0]  # (n, H, W)
-        recs_np = recs.cpu().numpy()[:, 0]
-        gt_geo = (
-            geometry.numpy()
-            if isinstance(geometry, torch.Tensor)
-            else np.asarray(geometry)
-        )
-        pred_geo = pred_geometry.cpu().numpy()
-
-        cells = []
-        for i in range(n):
-            cells.append(self._place_rgb(gts_np[i], gt_geo[i]))
-        for i in range(n):
-            cells.append(self._place_rgb(recs_np[i], pred_geo[i]))
-
-        grid = torchvision.utils.make_grid(torch.stack(cells), nrow=n)
-        self.writer.add_image("Validation/geometry_placed", grid, self.global_step)
-
-    @staticmethod
-    def _place_rgb(image: np.ndarray, geometry: np.ndarray) -> torch.Tensor:
-        """Place a single glyph and overlay origin/baseline/advance markers."""
-        canvas, origin_x, baseline_y, advance_x = place_glyph(image, geometry.tolist())
-        rgb = np.repeat(canvas[..., None], 3, axis=2)  # (H, W, 3) grayscale
-
-        thickness = 2
-        rgb[:, origin_x : origin_x + thickness] = (0.0, 0.0, 1.0)  # X origin (blue)
-        rgb[baseline_y : baseline_y + thickness, :] = (0.0, 0.0, 1.0)  # baseline (blue)
-        rgb[:, advance_x : advance_x + thickness] = (0.0, 1.0, 0.0)  # advance (green)
-
-        return torch.from_numpy(rgb).float().permute(2, 0, 1)  # (3, H, W)
 
 
 def _parse_strata(spec: str) -> dict[str, float]:
@@ -513,12 +389,6 @@ if __name__ == "__main__":
         type=int,
         default=2000,
         help="Linear LR warmup steps (then hold constant at --learning-rate)",
-    )
-    parser.add_argument(
-        "--geometry-weight",
-        type=float,
-        default=0.1,
-        help="Weight of the geometry regression objective (unit variance labels)",
     )
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument(

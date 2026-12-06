@@ -62,7 +62,7 @@ from hrothgar.dataset import (
 from hrothgar.dataset_constants import LATIN_KERNEL
 from hrothgar.fontquant import FontQuantTable, load_default_or_none
 from hrothgar.googlefonts import GoogleFont, GoogleFonts, StandaloneFont
-from hrothgar.render import GEOMETRY_SPEC, NORMALIZED, geometry_tensor, render
+from hrothgar.render import Frame, frame_for_codepoints, render
 
 NUM_WORKERS = int(os.environ.get("NUM_WORKERS", "8"))
 
@@ -239,6 +239,7 @@ class TrainInstance:
     variable: bool
     copies: int  # >1 when the sampler oversampled this instance
     codepoints: list[int]  # codepoints with a non-empty outline
+    frame: Frame  # per-font ink envelope; every glyph renders into this frame
 
     @property
     def font_meta(self) -> tuple[int, int]:
@@ -267,16 +268,15 @@ class _PairDataset(TorchDataset):
         instance_id, cp_idx = self.pairs[idx]
         instance = self.instances[instance_id]
         cp = self.cp_list[cp_idx]
-        img, geometry = render(
+        img, _ = render(
             instance.font,
             codepoint=cp,
             size=self.image_size,
             axis_position=instance.axis_position,
-            frame=NORMALIZED,
+            frame=instance.frame,
         )
         return {
             "image": img.unsqueeze(0),  # (1, H, W)
-            "geometry": geometry_tensor(geometry),  # (5,)
             "cp_idx": cp_idx,
             "instance_id": instance_id,
             "font_meta": torch.tensor(instance.font_meta, dtype=torch.float32),
@@ -286,7 +286,6 @@ class _PairDataset(TorchDataset):
 def _collate_fn(batch: list[dict]) -> dict:
     return {
         "images": torch.stack([b["image"] for b in batch]),
-        "geometry": torch.stack([b["geometry"] for b in batch]),
         "codepoints": torch.tensor([b["cp_idx"] for b in batch], dtype=torch.long),
         "instance_ids": torch.tensor(
             [b["instance_id"] for b in batch], dtype=torch.long
@@ -389,6 +388,7 @@ class FontIdDatasetMaker:
             abspath = self.repo / s.path
             font = StandaloneFont(abspath)
             cps = self._available_codepoints(font)
+            frame = frame_for_codepoints(font, cps)
             index_of[key] = len(self.instances)
             self.instances.append(
                 TrainInstance(
@@ -403,12 +403,12 @@ class FontIdDatasetMaker:
                     variable=s.variable,
                     copies=1,
                     codepoints=cps,
+                    frame=frame,
                 )
             )
 
         self.font_meta = [inst.font_meta for inst in self.instances]
         self._build_pairs()
-        self.geometry_std = self._compute_geometry_std()
         print(
             f"Instances: {len(self.instances)} unique "
             f"({sum(i.copies for i in self.instances)} rows); "
@@ -417,27 +417,6 @@ class FontIdDatasetMaker:
         print(f"Pairs: {len(self.train_pairs)} train / {len(self.val_pairs)} held-out")
 
     # -- pair construction ---------------------------------------------------
-
-    def _compute_geometry_std(self, n_samples: int = 2000) -> tuple[float, ...]:
-        """Per-label standard deviation of the geometry labels, over a sample of
-        training pairs (used to normalise the geometry loss)."""
-        if not self.train_pairs:
-            return tuple([1.0] * len(GEOMETRY_SPEC))
-        rng = random.Random(self.split_seed)
-        sample = rng.sample(self.train_pairs, min(n_samples, len(self.train_pairs)))
-        geos = []
-        for iid, cp_idx in sample:
-            inst = self.instances[iid]
-            _, geom = render(
-                inst.font,
-                codepoint=self.cp_list[cp_idx],
-                size=self.image_size,
-                axis_position=inst.axis_position,
-                frame=NORMALIZED,
-            )
-            geos.append(geometry_tensor(geom))
-        std = torch.stack(geos).std(dim=0).clamp_min(1e-3)
-        return tuple(std.tolist())
 
     def _available_codepoints(self, font: StandaloneFont) -> list[int]:
         """Codepoints in the vocabulary that this font draws with a real outline."""
