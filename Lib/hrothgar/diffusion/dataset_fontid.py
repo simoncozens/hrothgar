@@ -491,6 +491,18 @@ class FontIdDatasetMaker:
         dataset = _PairDataset(pairs, self.instances, self.cp_list, self.image_size)
         return _collate_fn([dataset[i] for i in range(len(pairs))])
 
+    def fixed_val_batch(self, n: int) -> dict:
+        """A deterministic batch of the first ``n`` held-out pairs.
+
+        ``val_pairs`` is shuffled with a fixed seed during construction, so the
+        leading ``n`` pairs are stable across calls and runs.  Used by the
+        timestep-banded validation-loss diagnostic, which needs a fixed set of
+        glyphs so its curve is a smooth function of the weights.
+        """
+        pairs = self.val_pairs[:n]
+        dataset = _PairDataset(pairs, self.instances, self.cp_list, self.image_size)
+        return _collate_fn([dataset[i] for i in range(len(pairs))])
+
     # -- sidecars ------------------------------------------------------------
 
     def instance_sidecar(self) -> list[dict]:

@@ -43,6 +43,21 @@ _INK_THRESHOLD = 0.5
 # this must be padded (with paper) before it can be scored.
 _SSIM_WINDOW = 11
 
+# Timestep-banded held-out denoising loss.  Three fixed timesteps per band (as
+# fractions of ``num_timesteps``), so each band is a 3-point mean.  The split is
+# in *noise level*, not raw t index, because the cosine schedule is non-uniform
+# in t.  high_t ~ coarse structure (the overfitting canary), mid_t ~ contour,
+# low_t ~ fine detail (which has a non-zero floor).
+VAL_LOSS_BANDS = {
+    "high_t": (0.85, 0.92, 0.99),
+    "mid_t": (0.4, 0.5, 0.6),
+    "low_t": (0.02, 0.1, 0.2),
+}
+# Number of held-out glyphs the diagnostic evaluates (fixed, deterministic).
+VAL_LOSS_N = 256
+# Seed for the fixed per-timestep noise; deterministic across calls and runs.
+VAL_LOSS_SEED = 0
+
 
 def _ink_mask(img: torch.Tensor) -> torch.Tensor:
     """Ink pixels of a ``(H, W)`` image in ``[0, 1]`` (dark = ink)."""
@@ -194,6 +209,22 @@ class FontIdTrainingLoop(TrainingLoop):
 
         self.ssim = StructuralSimilarityIndexMeasure(data_range=1.0).to(self.device)
 
+        # Timestep-banded held-out denoising loss: a cheap, low-variance
+        # generalization read on its own cadence (see VAL_LOSS_BANDS).
+        self.val_loss_every = train_args.val_loss_every
+        self.num_timesteps = config.timesteps
+        fixed = maker.fixed_val_batch(VAL_LOSS_N)
+        self.val_loss_gt = fixed["images"]  # (N, 1, H, W) on CPU, in [0, 1]
+        self.val_loss_cp = fixed["codepoints"]  # (N,)
+        self.val_loss_fm = fixed["font_meta"]  # (N, 2)
+        self.val_loss_timesteps = {
+            band: [
+                min(int(f * self.num_timesteps), self.num_timesteps - 1)
+                for f in fracs
+            ]
+            for band, fracs in VAL_LOSS_BANDS.items()
+        }
+
         self.target_steps = train_args.target_steps
         self.validation_every = train_args.validation_every
         self.validation_batches = train_args.validation_batches
@@ -242,7 +273,46 @@ class FontIdTrainingLoop(TrainingLoop):
             "loss": loss.detach().float(),
         }
 
+    def _fixed_noise(self, t_val: int, shape) -> torch.Tensor:
+        """Deterministic noise for a fixed timestep (seeded by ``t_val``)."""
+        gen = torch.Generator(device="cpu").manual_seed(VAL_LOSS_SEED + t_val)
+        return torch.randn(shape, generator=gen).to(self.device)
+
+    def _log_banded_val_loss(self) -> None:
+        """Timestep-banded held-out denoising loss (EMA weights, fixed t/eps).
+
+        Runs on its own cadence (``--val-loss-every``) because it is much cheaper
+        than the 50-step sampling validation: one forward pass per fixed
+        timestep, no sampling loop, no CFG.  The fixed glyphs and fixed noise
+        make the curve a smooth function of the weights, so a plateau (or a
+        rise, with train loss still falling) is readable where the sampled-image
+        metrics are too noisy.
+        """
+        if not self.val_loss_every or self.global_step % self.val_loss_every != 0:
+            return
+
+        x0 = self.val_loss_gt.to(self.device).float()
+        codepoints = self.val_loss_cp.to(self.device)
+        font_meta = self.val_loss_fm.to(self.device)
+
+        with torch.no_grad():
+            for band, t_vals in self.val_loss_timesteps.items():
+                per_t = []
+                for t_val in t_vals:
+                    t = torch.full(
+                        (x0.shape[0],), t_val, dtype=torch.long, device=self.device
+                    )
+                    noise = self._fixed_noise(t_val, x0.shape)
+                    mse = self.ema.model.p_losses_unweighted(
+                        x0, codepoints, font_meta, t, noise
+                    )
+                    per_t.append(mse.mean())
+                self.write_scalar(
+                    f"Validation/val_loss_{band}", torch.stack(per_t).mean()
+                )
+
     def post_train_step(self):
+        self._log_banded_val_loss()
         if self.global_step % self.validation_every != 0:
             return
 
@@ -575,6 +645,12 @@ if __name__ == "__main__":
     )
     parser.add_argument("--validation-every", type=int, default=2500)
     parser.add_argument("--validation-batches", type=int, default=20)
+    parser.add_argument(
+        "--val-loss-every",
+        type=int,
+        default=1000,
+        help="Cadence for the timestep-banded held-out denoising loss (0 disables)",
+    )
     parser.add_argument("--model-path", type=str, default=DEFAULT_MODEL_PATH)
 
     argv = sys.argv[1:]

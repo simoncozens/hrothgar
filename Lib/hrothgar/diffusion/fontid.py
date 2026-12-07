@@ -414,6 +414,20 @@ class FontIdDiffusion(nn.Module):
 
         return loss
 
+    def p_losses_unweighted(self, x_start, t, codepoint, font_meta, noise):
+        """Unweighted per-sample epsilon MSE at fixed ``(t, noise)``.
+
+        A deterministic function of the weights: full conditioning (no CFG
+        dropout) and no self-conditioning.  Used by the timestep-banded held-out
+        diagnostic; unlike :meth:`p_losses` it applies no min-SNR weighting, so
+        each band's value is not crushed toward zero at low noise and is
+        directly comparable across ``--min-snr-gamma`` settings.  ``x_start``
+        must already be in ``[-1, 1]``.
+        """
+        x = self.q_sample(x_start, t, noise)
+        pred = self.model(x, t, codepoint, font_meta, x_self_cond=None, cond_drop=None)
+        return F.mse_loss(pred, noise, reduction="none").mean(dim=(1, 2, 3))
+
     def forward(self, img, codepoint, font_meta, times=None):
         b = img.shape[0]
         img = normalize_to_neg_one_to_one(img)
@@ -547,6 +561,23 @@ class FontIdDiffusionModel(SaveLoadModel):
         self, img: torch.Tensor, codepoint: torch.Tensor, font_meta: torch.Tensor
     ) -> torch.Tensor:
         return self.diffusion(img, codepoint, font_meta)
+
+    def p_losses_unweighted(
+        self,
+        img: torch.Tensor,
+        codepoint: torch.Tensor,
+        font_meta: torch.Tensor,
+        t: torch.Tensor,
+        noise: torch.Tensor,
+    ) -> torch.Tensor:
+        """Unweighted per-sample epsilon MSE for ``img`` at fixed ``(t, noise)``.
+
+        ``img`` is in ``[0, 1]``; it is normalized to ``[-1, 1]`` before the
+        forward pass.  Full conditioning, no self-conditioning, no min-SNR
+        weighting — the deterministic single-step denoising error.
+        """
+        img = normalize_to_neg_one_to_one(img)
+        return self.diffusion.p_losses_unweighted(img, t, codepoint, font_meta, noise)
 
     @torch.no_grad()
     def sample(self, codepoint: torch.Tensor, font_meta: torch.Tensor) -> torch.Tensor:
