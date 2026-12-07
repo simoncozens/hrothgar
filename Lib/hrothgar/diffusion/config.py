@@ -264,6 +264,9 @@ class FontIdDiffusionConfig:
     # ResnetBlock's FiLM becomes a small expansion from it; None/0 = the default
     # per-block ``Linear(time+class -> 2*dim_out)``.
     cond_mlp_hidden: int | None = None
+    # Dropout applied between UNet residual blocks (feature regularization).
+    # Disabled at inference automatically: the EMA shadow runs in eval mode.
+    dropout: float = 0.1
 
     # Diffusion process.
     timesteps: int = 1000
@@ -288,9 +291,12 @@ class FontIdDiffusionConfig:
 
     # Training.
     learning_rate: float = 3.24e-5
-    weight_decay: float = 0.0
-    # Linear LR warmup (steps), then hold constant at ``learning_rate``.
+    weight_decay: float = 0.01
+    # Linear LR warmup (steps), then cosine decay to ``learning_rate *
+    # lr_min_ratio`` over the remainder of the training horizon.
     warmup_steps: int = 2000
+    # Cosine-decay floor as a fraction of ``learning_rate`` (0 = anneal to 0).
+    lr_min_ratio: float = 0.0
 
     def save_sidecar(self, model_path, extra: dict | None = None) -> None:
         """Save config as a JSON sidecar alongside the model weights.

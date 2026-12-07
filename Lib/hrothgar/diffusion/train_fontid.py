@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import os
 import random
 from contextlib import nullcontext
@@ -139,11 +140,13 @@ class FontIdTrainingLoop(TrainingLoop):
             dim_mults=train_args.dim_mults,
             style_emb_dim=train_args.style_emb_dim,
             cond_mlp_hidden=train_args.cond_mlp_hidden,
+            dropout=train_args.dropout,
             timesteps=train_args.timesteps,
             sampling_timesteps=train_args.sampling_timesteps,
             learning_rate=train_args.learning_rate,
             weight_decay=train_args.weight_decay,
             warmup_steps=train_args.warmup_steps,
+            lr_min_ratio=train_args.lr_min_ratio,
             min_snr_gamma=train_args.min_snr_gamma,
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
@@ -167,7 +170,9 @@ class FontIdTrainingLoop(TrainingLoop):
         self.model = build_fontid_model(config).to(self.device)
         self.ema = EMA(self.model, decay=EMA_DECAY)
         self.base_lr = train_args.learning_rate
+        self.min_lr = train_args.learning_rate * train_args.lr_min_ratio
         self.warmup_steps = train_args.warmup_steps
+        self.grad_clip_norm = train_args.grad_clip
         self.optimizer = torch.optim.AdamW(
             optimizer_param_groups(self.model, train_args.weight_decay),
             lr=train_args.learning_rate,
@@ -201,15 +206,29 @@ class FontIdTrainingLoop(TrainingLoop):
         return torch.autocast(device_type="cuda", dtype=self.amp_dtype)
 
     def _set_lr(self) -> float:
-        """Linear LR warmup from 0 to ``base_lr`` over ``warmup_steps``."""
-        if self.warmup_steps > 0:
-            frac = min(1.0, (self.global_step + 1) / self.warmup_steps)
-            lr = self.base_lr * frac
+        """Linear warmup, then cosine decay to ``min_lr`` over the horizon.
+
+        The cosine anneal is the defence against the late-stage memorization
+        that shows up as ``bbox_iou`` peaking then diverging on held-out glyphs
+        while train loss keeps falling.  ``global_step`` is restored on resume,
+        so the schedule continues seamlessly from the resumed position.
+        """
+        step = self.global_step + 1
+        if step < self.warmup_steps:
+            lr = self.base_lr * (step / self.warmup_steps)
         else:
-            lr = self.base_lr
+            horizon = max(self.target_steps - self.warmup_steps, 1)
+            progress = min((step - self.warmup_steps) / horizon, 1.0)
+            lr = self.min_lr + 0.5 * (self.base_lr - self.min_lr) * (
+                1.0 + math.cos(math.pi * progress)
+            )
         for group in self.optimizer.param_groups:
             group["lr"] = lr
         return lr
+
+    def _clip_gradients(self) -> None:
+        if self.grad_clip_norm:
+            torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
 
     def train_step(self, batch):
         self._set_lr()
@@ -473,15 +492,27 @@ if __name__ == "__main__":
     parser.add_argument(
         "--weight-decay",
         type=float,
-        default=0.0,
-        help="Weight decay applied to conv/linear weights only "
+        default=0.01,
+        help="AdamW weight decay applied to conv/linear weights only "
         "(embeddings, biases and norms are excluded)",
     )
     parser.add_argument(
         "--warmup-steps",
         type=int,
         default=2000,
-        help="Linear LR warmup steps (then hold constant at --learning-rate)",
+        help="Linear LR warmup steps before the cosine decay begins",
+    )
+    parser.add_argument(
+        "--lr-min-ratio",
+        type=float,
+        default=0.0,
+        help="Cosine-decay floor as a fraction of --learning-rate (0 = anneal to 0)",
+    )
+    parser.add_argument(
+        "--grad-clip",
+        type=float,
+        default=1.0,
+        help="Global gradient-norm clip (0 disables)",
     )
     parser.add_argument("--dim", type=int, default=128)
     parser.add_argument(
@@ -501,6 +532,12 @@ if __name__ == "__main__":
         type=int,
         default=None,
         help="Width of the shared conditioning projection (0/None = per-block MLP)",
+    )
+    parser.add_argument(
+        "--dropout",
+        type=float,
+        default=0.1,
+        help="Dropout between UNet residual blocks (feature regularization)",
     )
     parser.add_argument("--timesteps", type=int, default=1000)
     parser.add_argument("--sampling-timesteps", type=int, default=50)

@@ -84,12 +84,14 @@ class FontIdConditionalUnet(nn.Module):
         style_emb_dim: int = 1024,
         self_condition: bool = False,
         cond_mlp_hidden: int | None = None,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.channels = channels
         self.out_dim = channels
         self.self_condition = self_condition
         self.attn_dim_head = attn_dim_head
+        self.dropout = nn.Dropout(dropout)
 
         # With self-conditioning the denoiser also receives its own predicted
         # x0 from the previous step, concatenated channel-wise with x.
@@ -266,6 +268,7 @@ class FontIdConditionalUnet(nn.Module):
             x = _checkpoint(block1, x, t_emb, c_emb)
             h.append(x)
             x = _checkpoint(block2, x, t_emb, c_emb)
+            x = self.dropout(x)
             x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
@@ -273,12 +276,14 @@ class FontIdConditionalUnet(nn.Module):
         x = _checkpoint(self.mid_block1, x, t_emb, c_emb)
         x = _checkpoint(self.mid_attn, x)
         x = _checkpoint(self.mid_block2, x, t_emb, c_emb)
+        x = self.dropout(x)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
             x = _checkpoint(block1, x, t_emb, c_emb)
             x = torch.cat((x, h.pop()), dim=1)
             x = _checkpoint(block2, x, t_emb, c_emb)
+            x = self.dropout(x)
             x = _checkpoint(attn, x)
             x = upsample(x)
 
@@ -522,6 +527,7 @@ class FontIdDiffusionModel(SaveLoadModel):
             style_emb_dim=config.style_emb_dim,
             self_condition=config.self_condition,
             cond_mlp_hidden=config.cond_mlp_hidden,
+            dropout=config.dropout,
         )
         self.diffusion = FontIdDiffusion(
             unet,
