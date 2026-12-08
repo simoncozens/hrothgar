@@ -387,11 +387,15 @@ class FontIdTrainingLoop(TrainingLoop):
             if critic_rates:
                 self.write_scalar(
                     "Validation/content_error_rate",
-                    sum(r["content_error_rate"] for r in critic_rates) / len(critic_rates),
+                    torch.tensor(
+                        sum(r["content_error_rate"] for r in critic_rates) / len(critic_rates)
+                    ),
                 )
                 self.write_scalar(
                     "Validation/skeleton_error_rate",
-                    sum(r["skeleton_error_rate"] for r in critic_rates) / len(critic_rates),
+                    torch.tensor(
+                        sum(r["skeleton_error_rate"] for r in critic_rates) / len(critic_rates)
+                    ),
                 )
             self.writer.add_scalar(
                 "LearningRate",
