@@ -152,11 +152,13 @@ class GenerationCritic:
         for cp in self.bank_codepoints:
             best_cos[cp] = (feats @ self._bank_by_cp[cp].T).max(dim=1).values  # (N,)
 
-        claimed_cos = torch.stack([best_cos[cp] for cp in codepoints], dim=0)  # (N,)
-        B = torch.stack([best_cos[cp] for cp in self.bank_codepoints], dim=1)  # (N, n_cp)
+        # (N, n_cp) matrix of best cosine per query per codepoint.
+        B = torch.stack([best_cos[cp] for cp in self.bank_codepoints], dim=1)
         claimed_idx = torch.tensor(
             [self._cp_to_idx[cp] for cp in codepoints], device=self.device
         )
+        # Diagonal: query i scored against its *claimed* codepoint's bank only.
+        claimed_cos = B[torch.arange(len(codepoints), device=self.device), claimed_idx]  # (N,)
         B_masked = B.masked_fill(
             F.one_hot(claimed_idx, len(self.bank_codepoints)).bool(), -1.0
         )
