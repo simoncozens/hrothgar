@@ -146,6 +146,15 @@ class FontIdTrainingLoop(TrainingLoop):
         )
         self.maker = maker
 
+        # Generation critic (optional): logs content/skeleton-error rates at
+        # validation time if a bank has been built.  Loaded lazily so training
+        # steps don't pay DINO's residency cost.
+        self.critic = None
+        self.critic_bank = None
+        critic_arg = getattr(train_args, "critic_bank", None)
+        if critic_arg and (Path(critic_arg) / "bank.npz").exists():
+            self.critic_bank = Path(critic_arg)
+
         config = FontIdDiffusionConfig(
             image_size=train_args.image_size,
             num_codepoints=maker.num_codepoints,
@@ -311,6 +320,14 @@ class FontIdTrainingLoop(TrainingLoop):
                     f"Validation/val_loss_{band}", torch.stack(per_t).mean()
                 )
 
+    def _critic(self):
+        """Lazily load the generation critic on first validation use."""
+        if self.critic is None and self.critic_bank is not None:
+            from hrothgar.generation_critic import GenerationCritic
+
+            self.critic = GenerationCritic(self.critic_bank, device=self.device)
+        return self.critic
+
     def post_train_step(self):
         self._log_banded_val_loss()
         if self.global_step % self.validation_every != 0:
@@ -318,6 +335,8 @@ class FontIdTrainingLoop(TrainingLoop):
 
         self.model.eval()
         with torch.no_grad():
+            critic = self._critic()
+            critic_rates = []
             l1s, ssims = [], []
             bbox_ious, l1_shapes, ssim_shapes, blanks = [], [], [], []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
@@ -329,6 +348,13 @@ class FontIdTrainingLoop(TrainingLoop):
                     recs = self.ema.model.sample(codepoints, font_meta)
                 # Metrics in fp32 (SSIM is precision-sensitive).
                 recs = recs.float().clamp(0.0, 1.0)
+                if critic is not None and critic.has_thresholds:
+                    cps = [self.maker.cp_list[i] for i in codepoints.tolist()]
+                    scorable = [j for j, cp in enumerate(cps) if cp in critic.bank_codepoints]
+                    if scorable:
+                        critic_rates.append(
+                            critic.error_rates(recs[scorable], [cps[j] for j in scorable])
+                        )
                 l1s.append(F.l1_loss(recs, gts))
                 ssims.append(self.ssim(recs, gts))
 
@@ -358,6 +384,15 @@ class FontIdTrainingLoop(TrainingLoop):
             self.write_scalar("Validation/L1_shape", l1_shape)
             self.write_scalar("Validation/SSIM_shape", ssim_shape)
             self.write_scalar("Validation/blank_rate", blank_rate)
+            if critic_rates:
+                self.write_scalar(
+                    "Validation/content_error_rate",
+                    sum(r["content_error_rate"] for r in critic_rates) / len(critic_rates),
+                )
+                self.write_scalar(
+                    "Validation/skeleton_error_rate",
+                    sum(r["skeleton_error_rate"] for r in critic_rates) / len(critic_rates),
+                )
             self.writer.add_scalar(
                 "LearningRate",
                 self.optimizer.param_groups[0]["lr"],
@@ -652,6 +687,13 @@ if __name__ == "__main__":
         help="Cadence for the timestep-banded held-out denoising loss (0 disables)",
     )
     parser.add_argument("--model-path", type=str, default=DEFAULT_MODEL_PATH)
+    parser.add_argument(
+        "--critic-bank",
+        type=str,
+        default="models/generation_critic",
+        help="Directory of the generation-critic bank (bank.npz + thresholds.json); "
+        "content/skeleton-error rates are logged at validation when present",
+    )
 
     argv = sys.argv[1:]
 
