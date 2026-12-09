@@ -13,23 +13,37 @@ from transformers import Dinov2Model
 
 _INK_THRESHOLD = 0.5
 
-# ImageNet stats DINOv2 was trained with (grayscale is tiled to 3 channels
-# before normalisation).
+#: Pixels at or above this level are snapped to exactly white (1.0) before
+#: DINO.  The early diffusion model emits a grey haze (background ~0.87-0.99
+#: instead of 1.0), and DINO's global CLS feature reads that haze as a texture
+#: difference from the clean-white GT bank.  Ink is < 0.5, so this threshold
+#: sits safely above the ink and below any recognisable background.
+_WHITEN_THRESHOLD = 0.8
+
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
 _THRESHOLDS_FILENAME = "thresholds.json"
 
 
+def _whiten(images: torch.Tensor) -> torch.Tensor:
+    """Snap near-white pixels to exactly white, leaving ink untouched."""
+    return torch.where(
+        images >= _WHITEN_THRESHOLD, torch.ones_like(images), images
+    )
+
+
 def to_dino_batch(images: torch.Tensor, size: int) -> torch.Tensor:
     """``[0, 1]`` ink=0 images -> normalised ``(N, 3, size, size)`` tensor.
 
     Accepts ``(N, H, W)`` grayscale, ``(N, 1, H, W)``, or already 3-channel
-    ``(N, 3, H, W)``.  Bilinear-resizes to ``size`` and applies ImageNet
+    ``(N, 3, H, W)``.  Whitens the near-white background (see
+    :data:`_WHITEN_THRESHOLD`), bilinear-resizes to ``size`` and applies ImageNet
     normalisation, matching how the banks were extracted.
     """
     if images.ndim == 3:
         images = images[:, None]
+    images = _whiten(images)
     if images.shape[1] == 1:
         images = images.repeat(1, 3, 1, 1)
     images = F.interpolate(
@@ -172,8 +186,8 @@ class GenerationCritic:
             "claimed_dist": claimed_dist.cpu(),
         }
         if self.has_thresholds:
-            out["content_error"] = margin > self.content_threshold
-            out["skeleton_error"] = claimed_dist > self.skeleton_threshold
+            out["content_error"] = (margin > self.content_threshold).cpu()
+            out["skeleton_error"] = (claimed_dist > self.skeleton_threshold).cpu()
         return out
 
     def error_rates(self, images: torch.Tensor, codepoints) -> dict[str, float]:
