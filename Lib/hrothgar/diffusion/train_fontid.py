@@ -15,9 +15,11 @@ import random
 from contextlib import nullcontext
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import torchvision
+from PIL import Image, ImageDraw, ImageFont
 from torchmetrics.image import StructuralSimilarityIndexMeasure
 
 from hrothgar.diffusion.config import FontIdDiffusionConfig
@@ -124,13 +126,11 @@ def _shape_metrics(
 
 
 # Critic verdict -> ink colour (RGB, 0..1) for the validation visualization.
-# dark green = clean, dark red = content error only, orange = skeleton error
-# only, black = both.
+# dark green = clean (passed all critics); dark red = failed (the specific
+# critics that fired are spelled out in a white-on-red corner label).
 CRITIC_COLORS = {
     "clean": (0.0, 0.45, 0.0),
-    "content": (0.65, 0.0, 0.0),
-    "skeleton": (1.0, 0.6, 0.0),
-    "both": (0.0, 0.0, 0.0),
+    "fail": (0.7, 0.0, 0.0),
 }
 
 
@@ -141,6 +141,34 @@ def _tint_glyphs(glyphs: torch.Tensor, colors: torch.Tensor) -> torch.Tensor:
     """
     ink = 1.0 - glyphs
     return 1.0 - ink * (1.0 - colors[:, :, None, None])
+
+
+def _draw_critic_labels(glyphs: torch.Tensor, labels: list[str]) -> torch.Tensor:
+    """Compose a white-on-red critic label into the bottom-right of each glyph.
+
+    ``glyphs`` is ``(N, 3, H, W)`` float32 in ``[0, 1]``; ``labels`` is a
+    length-``N`` list of strings (``""`` = clean, no label).  ``"CSK"`` means
+    content + style + skeleton all fired.  Returns a new tensor.
+    """
+    out: list[torch.Tensor] = []
+    for img, lab in zip(glyphs, labels):
+        if not lab:
+            out.append(img.detach().cpu())
+            continue
+        arr = (img.detach().cpu().permute(1, 2, 0).numpy() * 255.0).astype("uint8")
+        pil = Image.fromarray(arr, mode="RGB")
+        draw = ImageDraw.Draw(pil)
+        W, H = pil.size
+        fh = max(9, H // 5)
+        font = ImageFont.load_default(size=fh)
+        tw = max(int(len(lab) * fh * 0.62), 8)
+        box = (W - tw - 4, H - fh - 4, W - 2, H - 2)
+        draw.rectangle(box, fill=(205, 0, 0))
+        draw.text((box[0] + 2, box[1] - 1), lab, fill=(255, 255, 255), font=font)
+        out.append(
+            torch.from_numpy(np.asarray(pil).astype("float32") / 255.0).permute(2, 0, 1)
+        )
+    return torch.stack(out).to(glyphs.device)
 
 
 class FontIdTrainingLoop(TrainingLoop):
@@ -170,14 +198,18 @@ class FontIdTrainingLoop(TrainingLoop):
         )
         self.maker = maker
 
-        # Generation critic (optional): logs content/skeleton-error rates at
-        # validation time if a bank has been built.  Loaded lazily so training
-        # steps don't pay DINO's residency cost.
+        # Generation critics (optional): log content/style/skeleton-error rates
+        # at validation time if their banks have been built.  Loaded lazily so
+        # training steps don't pay DINO's residency cost.
         self.critic = None
         self.critic_bank = None
+        self.style_critic = None
+        self.style_bank = None
         critic_arg = getattr(train_args, "critic_bank", None)
         if critic_arg and (Path(critic_arg) / "bank.npz").exists():
             self.critic_bank = Path(critic_arg)
+        if critic_arg and (Path(critic_arg) / "style_bank.npz").exists():
+            self.style_bank = Path(critic_arg)
 
         config = FontIdDiffusionConfig(
             image_size=train_args.image_size,
@@ -345,12 +377,20 @@ class FontIdTrainingLoop(TrainingLoop):
                 )
 
     def _critic(self):
-        """Lazily load the generation critic on first validation use."""
+        """Lazily load the content critic on first validation use."""
         if self.critic is None and self.critic_bank is not None:
             from hrothgar.generation_critic import GenerationCritic
 
             self.critic = GenerationCritic(self.critic_bank, device=self.device)
         return self.critic
+
+    def _style_critic(self):
+        """Lazily load the style critic (DINO patch-token bank) on first use."""
+        if self.style_critic is None and self.style_bank is not None:
+            from hrothgar.generation_critic import StyleCritic
+
+            self.style_critic = StyleCritic(self.style_bank, device=self.device)
+        return self.style_critic
 
     def post_train_step(self):
         self._log_banded_val_loss()
@@ -360,12 +400,14 @@ class FontIdTrainingLoop(TrainingLoop):
         self.model.eval()
         with torch.no_grad():
             critic = self._critic()
-            content_flags = []
-            hausdorffs = []
+            style_critic = self._style_critic()
+            content_errs, style_errs, skeleton_errs = [], [], []
+            content_scorables, style_scorables = [], []
             l1s, ssims = [], []
             bbox_ious, l1_shapes, ssim_shapes, blanks = [], [], [], []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
                 codepoints = batch["codepoints"].to(self.device)
+                instance_ids = batch["instance_ids"]
                 font_meta = batch["font_meta"].to(self.device)
                 gts = batch["images"].to(self.device).float()
 
@@ -373,18 +415,40 @@ class FontIdTrainingLoop(TrainingLoop):
                     recs = self.ema.model.sample(codepoints, font_meta)
                 # Metrics in fp32 (SSIM is precision-sensitive).
                 recs = recs.float().clamp(0.0, 1.0)
+                n = recs.shape[0]
+                cps = [self.maker.cp_list[i] for i in codepoints.tolist()]
+                paths = [self.maker.instances[i.item()].path for i in instance_ids]
+
+                # Content critic (cross-codepoint DINO margin).
+                ce = torch.zeros(n, dtype=torch.bool, device=self.device)
+                c_sc = torch.zeros(n, dtype=torch.bool, device=self.device)
                 if critic is not None and critic.has_thresholds:
-                    cps = [self.maker.cp_list[i] for i in codepoints.tolist()]
                     scorable = [j for j, cp in enumerate(cps) if cp in critic.bank_codepoints]
                     if scorable:
-                        content_flags.append(
-                            critic.score(recs[scorable], [cps[j] for j in scorable])["content_error"]
-                        )
+                        c_sc[scorable] = True
+                        ce[scorable] = critic.score(
+                            recs[scorable], [cps[j] for j in scorable]
+                        )["content_error"].to(self.device)
+                content_errs.append(ce)
+                content_scorables.append(c_sc)
+
+                # Style critic (DINO patch-token mean-cosine vs the font's bank).
+                se = torch.zeros(n, dtype=torch.bool, device=self.device)
+                s_sc = torch.zeros(n, dtype=torch.bool, device=self.device)
+                if style_critic is not None:
+                    s_idx = [j for j, p in enumerate(paths) if p in style_critic.path_to_idx]
+                    if s_idx:
+                        s_sc[s_idx] = True
+                        se[s_idx] = style_critic.error(recs[s_idx], [paths[j] for j in s_idx])
+                style_errs.append(se)
+                style_scorables.append(s_sc)
+
                 l1s.append(F.l1_loss(recs, gts))
                 ssims.append(self.ssim(recs, gts))
 
                 # Per-image layout (ink-bbox IoU) and shape (crop-to-ink)
                 # metrics, so background agreement can't mask overfitting.
+                skel_batch = []
                 for rec, gt in zip(recs, gts):
                     rec, gt = rec[0], gt[0]  # (H, W)
                     gt_mask = _ink_mask(gt)
@@ -396,7 +460,10 @@ class FontIdTrainingLoop(TrainingLoop):
                     l1_shape, ssim_shape = _shape_metrics(rec, gt, gt_mask, self.ssim)
                     l1_shapes.append(l1_shape)
                     ssim_shapes.append(ssim_shape)
-                    hausdorffs.append(hausdorff_distance(rec, gt))
+                    hd = hausdorff_distance(rec, gt)
+                    # Blank (NaN) counts as a structural failure.
+                    skel_batch.append(hd != hd or hd > SKELETON_HAUSDORFF_THRESHOLD)
+                skeleton_errs.append(torch.tensor(skel_batch, dtype=torch.bool, device=self.device))
 
             l1 = torch.stack(l1s).mean()
             ssim = torch.stack(ssims).mean()
@@ -410,14 +477,34 @@ class FontIdTrainingLoop(TrainingLoop):
             self.write_scalar("Validation/L1_shape", l1_shape)
             self.write_scalar("Validation/SSIM_shape", ssim_shape)
             self.write_scalar("Validation/blank_rate", blank_rate)
-            if content_flags:
+
+            content_err = torch.cat(content_errs)
+            style_err = torch.cat(style_errs)
+            skeleton_err = torch.cat(skeleton_errs)
+            content_sc = torch.cat(content_scorables)
+            style_sc = torch.cat(style_scorables)
+            if content_sc.any():
                 self.write_scalar(
                     "Validation/content_error_rate",
-                    torch.cat(content_flags).float().mean(),
+                    content_err[content_sc].float().mean(),
                 )
-            hausdorffs_t = torch.tensor(hausdorffs, dtype=torch.float32)
-            skeleton_rate = (hausdorffs_t > SKELETON_HAUSDORFF_THRESHOLD).float().mean()
-            self.write_scalar("Validation/skeleton_error_rate", skeleton_rate)
+            if style_sc.any():
+                self.write_scalar(
+                    "Validation/style_error_rate",
+                    style_err[style_sc].float().mean(),
+                )
+            self.write_scalar(
+                "Validation/skeleton_error_rate", skeleton_err.float().mean()
+            )
+            # Proportion of validation glyphs passing all three critics (over
+            # glyphs where content and style are both scoreable).
+            ok_mask = content_sc & style_sc
+            if ok_mask.any():
+                ok = ~(content_err | style_err | skeleton_err)
+                self.write_scalar(
+                    "Validation/critic_ok_rate", ok[ok_mask].float().mean()
+                )
+
             self.writer.add_scalar(
                 "LearningRate",
                 self.optimizer.param_groups[0]["lr"],
@@ -444,13 +531,13 @@ class FontIdTrainingLoop(TrainingLoop):
             recs = self.ema.model.sample(codepoints, font_meta)
         recs = recs.float().clamp(0.0, 1.0)
 
-        # Critic verdicts -> ink colour (dark green = clean, dark red =
-        # content error, orange = skeleton error, black = both).  Content uses
-        # the DINO cross-codepoint margin; skeleton uses the raw Hausdorff to
-        # GT.  Codepoints the critic has no bank for (e.g. ₹) show content as
-        # clean.
-        colors = torch.tensor([CRITIC_COLORS["clean"]] * n, device=self.device)
+        # Critic verdicts.  A glyph that passes all three critics is tinted
+        # green; otherwise it is tinted red and gets a white-on-red label in
+        # the bottom-right spelling out which critics fired (C=content,
+        # S=style, K=skeleton).  Codepoints the critic has no bank for (e.g.
+        # ₹) read as clean.
         content_flags = [False] * n
+        style_flags = [False] * n
         critic = self._critic()
         if critic is not None and critic.has_thresholds:
             actual_cps = [self.maker.cp_list[i.item()] for i in codepoints]
@@ -459,14 +546,35 @@ class FontIdTrainingLoop(TrainingLoop):
                 ce = critic.score(recs[scorable], [actual_cps[j] for j in scorable])["content_error"]
                 for k, j in enumerate(scorable):
                     content_flags[j] = bool(ce[k])
+        style_critic = self._style_critic()
+        if style_critic is not None:
+            paths = [self.maker.instances[i.item()].path for i in instance_ids]
+            s_idx = [j for j, p in enumerate(paths) if p in style_critic.path_to_idx]
+            if s_idx:
+                se = style_critic.error(recs[s_idx], [paths[j] for j in s_idx])
+                for k, j in enumerate(s_idx):
+                    style_flags[j] = bool(se[k])
+        skeleton_flags = [False] * n
         for j in range(n):
-            skeleton = hausdorff_distance(recs[j, 0], gts[j, 0]) > SKELETON_HAUSDORFF_THRESHOLD
-            if content_flags[j] and skeleton:
-                colors[j] = torch.tensor(CRITIC_COLORS["both"], device=self.device)
-            elif content_flags[j]:
-                colors[j] = torch.tensor(CRITIC_COLORS["content"], device=self.device)
-            elif skeleton:
-                colors[j] = torch.tensor(CRITIC_COLORS["skeleton"], device=self.device)
+            hd = hausdorff_distance(recs[j, 0], gts[j, 0])
+            skeleton_flags[j] = (hd != hd) or (hd > SKELETON_HAUSDORFF_THRESHOLD)
+
+        labels: list[str] = []
+        colors_list = []
+        for j in range(n):
+            lab = (
+                ("C" if content_flags[j] else "")
+                + ("S" if style_flags[j] else "")
+                + ("K" if skeleton_flags[j] else "")
+            )
+            labels.append(lab)
+            colors_list.append(
+                torch.tensor(
+                    CRITIC_COLORS["clean"] if not lab else CRITIC_COLORS["fail"],
+                    device=self.device,
+                )
+            )
+        colors = torch.stack(colors_list)
 
         # A second codepoint from each instance, as a style reference for the
         # eye, plus the (family, weight, style) identity of each row.
@@ -492,12 +600,13 @@ class FontIdTrainingLoop(TrainingLoop):
             )
         refs = torch.stack(refs).to(self.device)
 
-        # gts/refs stay grayscale (tiled to RGB); recs are colour-coded.
+        # gts/refs stay grayscale (tiled to RGB); recs are colour-coded and
+        # labelled with the critics that fired.
         grid = torch.cat(
             [
                 gts.repeat(1, 3, 1, 1),
                 refs.repeat(1, 3, 1, 1),
-                _tint_glyphs(recs, colors),
+                _draw_critic_labels(_tint_glyphs(recs, colors), labels),
             ],
             dim=0,
         )
@@ -507,8 +616,8 @@ class FontIdTrainingLoop(TrainingLoop):
             self.global_step,
         )
         text_lines.append(
-            "legend (recon row): dark green=clean, dark red=content error, "
-            "orange=skeleton error, black=both"
+            "legend (recon row): green=clean; red label=C(content)/S(style)/"
+            "K(skeleton) error"
         )
         self.writer.add_text(
             "Validation/pairs", "\n".join(text_lines), self.global_step

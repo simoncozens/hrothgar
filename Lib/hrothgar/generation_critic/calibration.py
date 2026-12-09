@@ -49,18 +49,16 @@ def write_thresholds(
     content_threshold: float,
     skeleton_threshold: float,
     far: float = 0.05,
+    style_threshold: float | None = None,
 ) -> Path:
-    """Write the ``thresholds.json`` sidecar the critic loads at construction."""
+    """Write the ``thresholds.json`` sidecar the critics load at construction."""
     path = Path(bank_dir) / _THRESHOLDS_FILENAME
-    path.write_text(
-        json.dumps(
-            {
-                "content_threshold": content_threshold,
-                "skeleton_threshold": skeleton_threshold,
-                "far": far,
-            },
-            indent=2,
-        )
-        + "\n"
-    )
+    data: dict = {
+        "content_threshold": content_threshold,
+        "skeleton_threshold": skeleton_threshold,
+        "far": far,
+    }
+    if style_threshold is not None:
+        data["style_threshold"] = style_threshold
+    path.write_text(json.dumps(data, indent=2) + "\n")
     return path
