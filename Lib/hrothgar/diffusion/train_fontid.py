@@ -23,6 +23,10 @@ from torchmetrics.image import StructuralSimilarityIndexMeasure
 from hrothgar.diffusion.config import FontIdDiffusionConfig
 from hrothgar.diffusion.dataset_fontid import FontIdDatasetMaker
 from hrothgar.diffusion.fontid import build_fontid_model
+from hrothgar.generation_critic.skeleton import (
+    SKELETON_HAUSDORFF_THRESHOLD,
+    hausdorff_distance,
+)
 from hrothgar.render import render
 from hrothgar.utils import (
     EMA,
@@ -356,7 +360,8 @@ class FontIdTrainingLoop(TrainingLoop):
         self.model.eval()
         with torch.no_grad():
             critic = self._critic()
-            critic_rates = []
+            content_flags = []
+            hausdorffs = []
             l1s, ssims = [], []
             bbox_ious, l1_shapes, ssim_shapes, blanks = [], [], [], []
             for batch in itertools.islice(self.val_loader, self.validation_batches):
@@ -372,8 +377,8 @@ class FontIdTrainingLoop(TrainingLoop):
                     cps = [self.maker.cp_list[i] for i in codepoints.tolist()]
                     scorable = [j for j, cp in enumerate(cps) if cp in critic.bank_codepoints]
                     if scorable:
-                        critic_rates.append(
-                            critic.error_rates(recs[scorable], [cps[j] for j in scorable])
+                        content_flags.append(
+                            critic.score(recs[scorable], [cps[j] for j in scorable])["content_error"]
                         )
                 l1s.append(F.l1_loss(recs, gts))
                 ssims.append(self.ssim(recs, gts))
@@ -391,6 +396,7 @@ class FontIdTrainingLoop(TrainingLoop):
                     l1_shape, ssim_shape = _shape_metrics(rec, gt, gt_mask, self.ssim)
                     l1_shapes.append(l1_shape)
                     ssim_shapes.append(ssim_shape)
+                    hausdorffs.append(hausdorff_distance(rec, gt))
 
             l1 = torch.stack(l1s).mean()
             ssim = torch.stack(ssims).mean()
@@ -404,19 +410,14 @@ class FontIdTrainingLoop(TrainingLoop):
             self.write_scalar("Validation/L1_shape", l1_shape)
             self.write_scalar("Validation/SSIM_shape", ssim_shape)
             self.write_scalar("Validation/blank_rate", blank_rate)
-            if critic_rates:
+            if content_flags:
                 self.write_scalar(
                     "Validation/content_error_rate",
-                    torch.tensor(
-                        sum(r["content_error_rate"] for r in critic_rates) / len(critic_rates)
-                    ),
+                    torch.cat(content_flags).float().mean(),
                 )
-                self.write_scalar(
-                    "Validation/skeleton_error_rate",
-                    torch.tensor(
-                        sum(r["skeleton_error_rate"] for r in critic_rates) / len(critic_rates)
-                    ),
-                )
+            hausdorffs_t = torch.tensor(hausdorffs, dtype=torch.float32)
+            skeleton_rate = (hausdorffs_t > SKELETON_HAUSDORFF_THRESHOLD).float().mean()
+            self.write_scalar("Validation/skeleton_error_rate", skeleton_rate)
             self.writer.add_scalar(
                 "LearningRate",
                 self.optimizer.param_groups[0]["lr"],
@@ -444,23 +445,28 @@ class FontIdTrainingLoop(TrainingLoop):
         recs = recs.float().clamp(0.0, 1.0)
 
         # Critic verdicts -> ink colour (dark green = clean, dark red =
-        # content error, orange = skeleton error, black = both).  Codepoints
-        # the critic has no bank for (e.g. ₹) show as clean.
+        # content error, orange = skeleton error, black = both).  Content uses
+        # the DINO cross-codepoint margin; skeleton uses the raw Hausdorff to
+        # GT.  Codepoints the critic has no bank for (e.g. ₹) show content as
+        # clean.
         colors = torch.tensor([CRITIC_COLORS["clean"]] * n, device=self.device)
+        content_flags = [False] * n
         critic = self._critic()
         if critic is not None and critic.has_thresholds:
             actual_cps = [self.maker.cp_list[i.item()] for i in codepoints]
             scorable = [j for j, cp in enumerate(actual_cps) if cp in critic.bank_codepoints]
             if scorable:
-                out = critic.score(recs[scorable], [actual_cps[j] for j in scorable])
-                ce, se = out["content_error"], out["skeleton_error"]
+                ce = critic.score(recs[scorable], [actual_cps[j] for j in scorable])["content_error"]
                 for k, j in enumerate(scorable):
-                    if ce[k] and se[k]:
-                        colors[j] = torch.tensor(CRITIC_COLORS["both"], device=self.device)
-                    elif ce[k]:
-                        colors[j] = torch.tensor(CRITIC_COLORS["content"], device=self.device)
-                    elif se[k]:
-                        colors[j] = torch.tensor(CRITIC_COLORS["skeleton"], device=self.device)
+                    content_flags[j] = bool(ce[k])
+        for j in range(n):
+            skeleton = hausdorff_distance(recs[j, 0], gts[j, 0]) > SKELETON_HAUSDORFF_THRESHOLD
+            if content_flags[j] and skeleton:
+                colors[j] = torch.tensor(CRITIC_COLORS["both"], device=self.device)
+            elif content_flags[j]:
+                colors[j] = torch.tensor(CRITIC_COLORS["content"], device=self.device)
+            elif skeleton:
+                colors[j] = torch.tensor(CRITIC_COLORS["skeleton"], device=self.device)
 
         # A second codepoint from each instance, as a style reference for the
         # eye, plus the (family, weight, style) identity of each row.

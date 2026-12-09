@@ -21,5 +21,18 @@ is accepted and the two thresholds are plain constants loaded from a sidecar.
 from .bank import build_banks
 from .calibration import fit_thresholds, write_thresholds
 from .critic import GenerationCritic
+from .skeleton import (
+    SKELETON_HAUSDORFF_THRESHOLD,
+    hausdorff_distance,
+    skeleton_error,
+)
 
-__all__ = ["GenerationCritic", "build_banks", "fit_thresholds", "write_thresholds"]
+__all__ = [
+    "GenerationCritic",
+    "build_banks",
+    "fit_thresholds",
+    "write_thresholds",
+    "SKELETON_HAUSDORFF_THRESHOLD",
+    "hausdorff_distance",
+    "skeleton_error",
+]
