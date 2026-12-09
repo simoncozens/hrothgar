@@ -119,6 +119,26 @@ def _shape_metrics(
     return F.l1_loss(rec, gt), ssim(rec[None, None], gt[None, None])
 
 
+# Critic verdict -> ink colour (RGB, 0..1) for the validation visualization.
+# dark green = clean, dark red = content error only, orange = skeleton error
+# only, black = both.
+CRITIC_COLORS = {
+    "clean": (0.0, 0.45, 0.0),
+    "content": (0.65, 0.0, 0.0),
+    "skeleton": (1.0, 0.6, 0.0),
+    "both": (0.0, 0.0, 0.0),
+}
+
+
+def _tint_glyphs(glyphs: torch.Tensor, colors: torch.Tensor) -> torch.Tensor:
+    """Tint the ink of ``(N, 1, H, W)`` [0,1] ink=0 glyphs to ``(N, 3)`` RGB colors.
+
+    Background stays white (1.0); the ink (near 0) takes the colour.
+    """
+    ink = 1.0 - glyphs
+    return 1.0 - ink * (1.0 - colors[:, :, None, None])
+
+
 class FontIdTrainingLoop(TrainingLoop):
     """Factorized font-ID diffusion training loop."""
 
@@ -423,6 +443,25 @@ class FontIdTrainingLoop(TrainingLoop):
             recs = self.ema.model.sample(codepoints, font_meta)
         recs = recs.float().clamp(0.0, 1.0)
 
+        # Critic verdicts -> ink colour (dark green = clean, dark red =
+        # content error, orange = skeleton error, black = both).  Codepoints
+        # the critic has no bank for (e.g. ₹) show as clean.
+        colors = torch.tensor([CRITIC_COLORS["clean"]] * n, device=self.device)
+        critic = self._critic()
+        if critic is not None and critic.has_thresholds:
+            actual_cps = [self.maker.cp_list[i.item()] for i in codepoints]
+            scorable = [j for j, cp in enumerate(actual_cps) if cp in critic.bank_codepoints]
+            if scorable:
+                out = critic.score(recs[scorable], [actual_cps[j] for j in scorable])
+                ce, se = out["content_error"], out["skeleton_error"]
+                for k, j in enumerate(scorable):
+                    if ce[k] and se[k]:
+                        colors[j] = torch.tensor(CRITIC_COLORS["both"], device=self.device)
+                    elif ce[k]:
+                        colors[j] = torch.tensor(CRITIC_COLORS["content"], device=self.device)
+                    elif se[k]:
+                        colors[j] = torch.tensor(CRITIC_COLORS["skeleton"], device=self.device)
+
         # A second codepoint from each instance, as a style reference for the
         # eye, plus the (family, weight, style) identity of each row.
         rng = random.Random(self.maker.split_seed)
@@ -447,11 +486,23 @@ class FontIdTrainingLoop(TrainingLoop):
             )
         refs = torch.stack(refs).to(self.device)
 
-        grid = torch.cat([gts, refs, recs], dim=0)
+        # gts/refs stay grayscale (tiled to RGB); recs are colour-coded.
+        grid = torch.cat(
+            [
+                gts.repeat(1, 3, 1, 1),
+                refs.repeat(1, 3, 1, 1),
+                _tint_glyphs(recs, colors),
+            ],
+            dim=0,
+        )
         self.writer.add_image(
             "Validation/gt_ref_recon",
             torchvision.utils.make_grid(grid, nrow=n),
             self.global_step,
+        )
+        text_lines.append(
+            "legend (recon row): dark green=clean, dark red=content error, "
+            "orange=skeleton error, black=both"
         )
         self.writer.add_text(
             "Validation/pairs", "\n".join(text_lines), self.global_step
