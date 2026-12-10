@@ -231,6 +231,8 @@ class FontIdTrainingLoop(TrainingLoop):
             cond_drop_prob=train_args.cond_drop_prob,
             cond_scale=train_args.cond_scale,
             rescaled_phi=train_args.rescaled_phi,
+            glyphloss_weight=train_args.glyphloss_weight,
+            glyphloss_snr_gate=train_args.glyphloss_snr_gate,
         )
         config.save_sidecar(
             train_args.model_path,
@@ -821,6 +823,18 @@ if __name__ == "__main__":
         type=float,
         default=0.0,
         help="Min-SNR loss weighting gamma (<= 0 disables, uniform)",
+    )
+    parser.add_argument(
+        "--glyphloss-weight",
+        type=float,
+        default=0.0,
+        help="Edge-weighted glyphloss on predicted x0 at low-noise steps (0 disables)",
+    )
+    parser.add_argument(
+        "--glyphloss-snr-gate",
+        type=float,
+        default=1.0,
+        help="Apply glyphloss only where SNR = alpha/(1-alpha) exceeds this",
     )
     parser.add_argument(
         "--cond-drop-prob",

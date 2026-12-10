@@ -44,6 +44,8 @@ from denoising_diffusion_pytorch.classifier_free_guidance import (
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 
+from glyphloss import GlyphReconstructionLoss
+
 from hrothgar.diffusion.attention import SDPAAttention
 from hrothgar.diffusion.config import FontIdDiffusionConfig
 from hrothgar.utils import SaveLoadModel
@@ -312,6 +314,8 @@ class FontIdDiffusion(nn.Module):
         cond_drop_prob: float = 0.0,
         cond_scale: float = 1.0,
         rescaled_phi: float = 0.0,
+        glyphloss_weight: float = 0.0,
+        glyphloss_snr_gate: float = 1.0,
     ) -> None:
         super().__init__()
         assert model.channels == model.out_dim
@@ -323,6 +327,9 @@ class FontIdDiffusion(nn.Module):
         self.cond_drop_prob = cond_drop_prob
         self.cond_scale = cond_scale
         self.rescaled_phi = rescaled_phi
+        self.glyphloss_weight = glyphloss_weight
+        self.glyphloss_snr_gate = glyphloss_snr_gate
+        self.glyphloss_fn = GlyphReconstructionLoss()
 
         if beta_schedule == "linear":
             betas = linear_beta_schedule(timesteps)
@@ -425,6 +432,27 @@ class FontIdDiffusion(nn.Module):
             snr = self.alphas_cumprod[t] / (1.0 - self.alphas_cumprod[t])  # (B,)
             weight = snr.clamp(max=self.min_snr_gamma) / snr
             loss = (loss * weight).mean()
+
+        # Auxiliary edge-weighted glyph reconstruction loss on the predicted x0,
+        # gated to low-noise timesteps where x0_pred is legible.  This pushes
+        # gradient toward the anti-aliased outline instead of the flat
+        # black/white interior, so the model spends capacity on edge detail
+        # rather than on making ink black and paper white.
+        if self.glyphloss_weight > 0:
+            snr = self.alphas_cumprod[t] / (1.0 - self.alphas_cumprod[t])  # (B,)
+            gate = snr > self.glyphloss_snr_gate
+            if gate.any():
+                # glyphloss's FFT spectral term needs fp32, so run it outside the
+                # bf16 autocast region; the explicit casts keep the gradient path
+                # back to ``pred``.
+                with torch.autocast(device_type="cuda", enabled=False):
+                    x0_pred = self.predict_start_from_noise(
+                        x[gate].float(), t[gate], pred[gate].float()
+                    ).clamp(-1.0, 1.0)
+                    pred_01 = unnormalize_to_zero_to_one(x0_pred)
+                    tgt_01 = unnormalize_to_zero_to_one(x_start[gate].float())
+                    glyph = self.glyphloss_fn(pred_01, tgt_01)
+                loss = loss + self.glyphloss_weight * glyph
 
         return loss
 
@@ -598,6 +626,8 @@ class FontIdDiffusionModel(SaveLoadModel):
             cond_drop_prob=config.cond_drop_prob,
             cond_scale=config.cond_scale,
             rescaled_phi=config.rescaled_phi,
+            glyphloss_weight=config.glyphloss_weight,
+            glyphloss_snr_gate=config.glyphloss_snr_gate,
         )
 
     def forward(

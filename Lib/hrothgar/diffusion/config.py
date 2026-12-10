@@ -299,6 +299,12 @@ class FontIdDiffusionConfig:
     warmup_steps: int = 2000
     # Cosine-decay floor as a fraction of ``learning_rate`` (0 = anneal to 0).
     lr_min_ratio: float = 0.0
+    # Auxiliary edge-weighted glyph reconstruction loss (glyphloss) on the
+    # predicted x0, gated to low-noise timesteps where x0_pred is legible.
+    # 0 disables it (pure diffusion).
+    glyphloss_weight: float = 0.0
+    # Apply glyphloss only where SNR = ᾱ/(1−ᾱ) exceeds this (low-noise steps).
+    glyphloss_snr_gate: float = 1.0
 
     def save_sidecar(self, model_path, extra: dict | None = None) -> None:
         """Save config as a JSON sidecar alongside the model weights.
