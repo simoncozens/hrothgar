@@ -819,7 +819,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--min-snr-gamma",
         type=float,
-        default=5.0,
+        default=0.0,
         help="Min-SNR loss weighting gamma (<= 0 disables, uniform)",
     )
     parser.add_argument(
@@ -838,7 +838,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--rescaled-phi",
         type=float,
-        default=0.7,
+        default=0.0,
         help="CFG rescaling interpolation (0 = no rescaling, 1 = full rescale)",
     )
     parser.add_argument(

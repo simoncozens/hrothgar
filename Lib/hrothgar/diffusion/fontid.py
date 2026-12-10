@@ -268,7 +268,8 @@ class FontIdConditionalUnet(nn.Module):
             x = _checkpoint(block1, x, t_emb, c_emb)
             h.append(x)
             x = _checkpoint(block2, x, t_emb, c_emb)
-            x = self.dropout(x)
+            if x.shape[-1] <= 32:
+                x = self.dropout(x)
             x = _checkpoint(attn, x)
             h.append(x)
             x = downsample(x)
@@ -276,14 +277,16 @@ class FontIdConditionalUnet(nn.Module):
         x = _checkpoint(self.mid_block1, x, t_emb, c_emb)
         x = _checkpoint(self.mid_attn, x)
         x = _checkpoint(self.mid_block2, x, t_emb, c_emb)
-        x = self.dropout(x)
+        if x.shape[-1] <= 32:
+            x = self.dropout(x)
 
         for block1, block2, attn, upsample in self.ups:
             x = torch.cat((x, h.pop()), dim=1)
             x = _checkpoint(block1, x, t_emb, c_emb)
             x = torch.cat((x, h.pop()), dim=1)
             x = _checkpoint(block2, x, t_emb, c_emb)
-            x = self.dropout(x)
+            if x.shape[-1] <= 32:
+                x = self.dropout(x)
             x = _checkpoint(attn, x)
             x = upsample(x)
 
@@ -305,10 +308,10 @@ class FontIdDiffusion(nn.Module):
         beta_schedule: str = "cosine",
         ddim_sampling_eta: float = 0.0,
         self_condition: bool = False,
-        min_snr_gamma: float = 5.0,
+        min_snr_gamma: float = 0.0,
         cond_drop_prob: float = 0.0,
         cond_scale: float = 1.0,
-        rescaled_phi: float = 0.7,
+        rescaled_phi: float = 0.0,
     ) -> None:
         super().__init__()
         assert model.channels == model.out_dim
@@ -502,10 +505,13 @@ class FontIdDiffusion(nn.Module):
                 ).float()
                 cond, uncond = out.chunk(2, dim=0)
 
-                # Each half's clamped x0, kept for the next step's self-conditioning.
-                x_start_cond = self.predict_start_from_noise(
+                # Keep unclamped conditional x0 for CFG rescaling so both stds
+                # are measured on the same unclamped footing, and clamped x0s
+                # for each branch's next-step self-conditioning.
+                x_start_cond_raw = self.predict_start_from_noise(
                     img, time_cond, cond
-                ).clamp(-1.0, 1.0)
+                )
+                x_start_cond = x_start_cond_raw.clamp(-1.0, 1.0)
                 x_start_uncond = self.predict_start_from_noise(
                     img, time_cond, uncond
                 ).clamp(-1.0, 1.0)
@@ -513,27 +519,17 @@ class FontIdDiffusion(nn.Module):
                 scaled = uncond + self.cond_scale * (cond - uncond)
                 x_start = self.predict_start_from_noise(img, time_cond, scaled)
                 if self.rescaled_phi and self.rescaled_phi > 0:
-                    # Rescale in x0 (image) space, not epsilon space.  The
-                    # epsilon's std is dominated by the white background's
-                    # unit-Gaussian noise, so rescaling it shrinks the
-                    # background and — after predict_start_from_noise's
-                    # √(1−ᾱ)/√ᾱ amplification at high t — smears noise into
-                    # ink (blotches).  Rescaling x0 (≈1.0 in the background)
-                    # just nudges it slightly off-white.
-                    std = lambda t: torch.std(
-                        t, dim=tuple(range(1, t.ndim)), keepdim=True
-                    )
-                    rescaled = x_start * (
-                        std(x_start_cond) / std(x_start).clamp_min(1e-6)
-                    )
+                    # Rescale in unclamped x0 space around each image's mean so
+                    # both stds are comparable (unclamped vs unclamped) and the
+                    # near-white background is not pulled toward mid-grey (0).
+                    dims = tuple(range(1, x_start.ndim))
+                    std_cond = torch.std(x_start_cond_raw, dim=dims, keepdim=True)
+                    std_cfg = torch.std(x_start, dim=dims, keepdim=True).clamp_min(1e-6)
+                    mean_cfg = x_start.mean(dim=dims, keepdim=True)
+                    rescaled = mean_cfg + (x_start - mean_cfg) * (std_cond / std_cfg)
                     x_start = rescaled * self.rescaled_phi + x_start * (
                         1.0 - self.rescaled_phi
                     )
-                    # Recover the epsilon consistent with the rescaled x0 for
-                    # the DDIM step below.
-                    pred_noise = self.predict_noise_from_start(img, time_cond, x_start)
-                else:
-                    pred_noise = scaled
                 x_start = x_start.clamp(-1.0, 1.0)
             else:
                 pred_noise = self.model(
@@ -547,6 +543,11 @@ class FontIdDiffusion(nn.Module):
             if time_next < 0:
                 img = x_start
                 continue
+
+            # Derive epsilon from the final clamped x_start so the DDIM update
+            # uses a mutually consistent (x_start, pred_noise) pair regardless
+            # of whether CFG, rescaling, or clamping modified x_start.
+            pred_noise = self.predict_noise_from_start(img, time_cond, x_start)
 
             alpha = self.alphas_cumprod[time]
             alpha_next = self.alphas_cumprod[time_next]

@@ -316,6 +316,9 @@ class TrainingLoop:
     def post_train_epoch(self):
         pass
 
+    def _clip_gradients(self):
+        pass
+
     def _update_ema(self):
         if self.ema is not None:
             self.ema.update(self.model, self.global_step)
@@ -362,6 +365,7 @@ class TrainingLoop:
                     self.optimizer.zero_grad(set_to_none=True)
                     loss, loss_info = self.train_step(batch)
                     loss.backward()
+                    self._clip_gradients()
                     self.optimizer.step()
                     self._update_ema()
 

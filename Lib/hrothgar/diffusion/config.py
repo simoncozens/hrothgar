@@ -275,19 +275,21 @@ class FontIdDiffusionConfig:
     ddim_sampling_eta: float = 0.0
     # Min-SNR loss weighting (for the noise/eps objective):
     # w(t) = min(SNR(t), gamma) / SNR(t) = min(gamma / SNR(t), 1).  ``<= 0``
-    # disables it (uniform weighting).
-    min_snr_gamma: float = 5.0
+    # disables it (uniform weighting — default, because min-SNR on eps + cosine
+    # heavily downweights low-t steps where stroke edges and serifs converge).
+    min_snr_gamma: float = 0.0
     # Self-conditioning: condition the denoiser on its own predicted x0 from the
     # previous sampling step (and ~50% of the time during training).
     self_condition: bool = True
     # Classifier-free guidance.  ``cond_drop_prob`` is the fraction of training
     # samples whose (codepoint, style) conditioning is replaced with a learned
     # null embedding; ``cond_scale`` is the guidance scale used at sampling.
-    # ``rescaled_phi`` interpolates the CFG output toward a std-preserving
-    # rescaling so guidance sharpens without over-saturating near-binary ink.
+    # ``rescaled_phi`` interpolates the CFG x0 prediction toward a std-preserving
+    # rescaling; 0.0 (disabled) is the default for near-binary glyphs at
+    # moderate cond_scale, where clamping x0 to [-1, 1] is sufficient.
     cond_drop_prob: float = 0.1
     cond_scale: float = 2.0
-    rescaled_phi: float = 0.7
+    rescaled_phi: float = 0.0
 
     # Training.
     learning_rate: float = 3.24e-5
