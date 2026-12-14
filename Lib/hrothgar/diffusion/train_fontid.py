@@ -295,8 +295,17 @@ class FontIdTrainingLoop(TrainingLoop):
         self.target_steps = train_args.target_steps
         self.validation_every = train_args.validation_every
         self.validation_batches = train_args.validation_batches
-        self.num_epochs = (self.target_steps // max(len(self.train_loader), 1)) + 1
+        self.num_epochs = (
+            (self.target_steps * self.grad_accum_steps)
+            // max(len(self.train_loader), 1)
+        ) + 1
         self.validation_direction = "higher"  # maximize held-out frame SSIM
+        if self.grad_accum_steps > 1:
+            print(
+                f"Gradient accumulation: {self.grad_accum_steps} micro-batches x "
+                f"{train_args.batch_size} = "
+                f"{train_args.batch_size * self.grad_accum_steps} effective batch size"
+            )
 
     def _autocast_context(self):
         if not self.use_amp:
@@ -668,6 +677,13 @@ if __name__ == "__main__":
         help="Allow training with uncommitted changes",
     )
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=1,
+        help="Micro-batches to accumulate per optimizer step "
+        "(effective batch size = batch_size * grad_accum_steps)",
+    )
     parser.add_argument("--image-size", type=int, default=128)
     parser.add_argument(
         "--character-set",

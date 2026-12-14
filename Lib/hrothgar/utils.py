@@ -204,6 +204,7 @@ class TrainingLoop:
     optimizer: torch.optim.Optimizer  # Set in post_init
     train_loader: torch.utils.data.DataLoader  # Set in post_init
     test_loader: torch.utils.data.DataLoader  # Set in post_init
+    grad_accum_steps: int = 1
 
     def __init__(self, train_args):
         from torch.utils.tensorboard import SummaryWriter
@@ -219,7 +220,16 @@ class TrainingLoop:
         self.global_step = 0
         self.model_path = train_args.model_path
         self.ema = None  # set by subclasses in post_init
+        self.grad_accum_steps = int(getattr(train_args, "grad_accum_steps", 1))
+        if self.grad_accum_steps < 1:
+            raise ValueError(
+                f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}"
+            )
         self.post_init(train_args)
+        if self.grad_accum_steps < 1:
+            raise ValueError(
+                f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}"
+            )
         if self.validation_direction == "higher":
             self.validation_metric = float("-inf")
         else:
@@ -316,12 +326,18 @@ class TrainingLoop:
     def post_train_epoch(self):
         pass
 
-    def _clip_gradients(self):
-        pass
-
     def _update_ema(self):
         if self.ema is not None:
             self.ema.update(self.model, self.global_step)
+
+    def _clip_gradients(self) -> None:
+        """Hook for gradient clipping, called once per optimizer step after
+        all micro-batch gradients have been accumulated and before
+        ``optimizer.step()``.
+
+        The base loop does nothing; subclasses override this (e.g. fontid clips
+        the global gradient norm before the optimizer step).
+        """
 
     def validation(self):
         pass
@@ -340,18 +356,44 @@ class TrainingLoop:
         raise NotImplementedError("post_init must be implemented by subclass")
 
     def train(self):
+        """Run the training loop until ``must_stop()`` is true.
+
+        Supports gradient accumulation via ``self.grad_accum_steps`` (default 1):
+        ``grad_accum_steps`` equal-sized micro-batches are forward/backward-passed
+        and their accumulated fp32 gradients are divided by ``grad_accum_steps``
+        before a single ``_clip_gradients()``, ``optimizer.step()``,
+        ``_update_ema()``, and ``post_train_step()``.  Dividing ``p.grad`` after
+        accumulation (rather than ``loss / grad_accum_steps`` before backward)
+        avoids bf16/fp16 mantissa truncation on non-power-of-two accumulation
+        counts (e.g. ``1/7``).  ``global_step`` (and therefore LR schedules, EMA
+        warmup, ``target_steps``, ``LOG_EVERY_STEPS``, and validation cadences)
+        counts *optimizer steps*.  Accumulation carries seamlessly across epoch
+        boundaries so every optimizer step sees the exact target effective batch
+        size.
+        """
         if len(self.train_loader) == 0:
             raise ValueError("Training loader is empty; cannot start training.")
+        if self.grad_accum_steps < 1:
+            raise ValueError(
+                f"grad_accum_steps must be >= 1, got {self.grad_accum_steps}"
+            )
         import pkbar
 
+        accum_steps = self.grad_accum_steps
         try:
             # Accumulate loss scalars on-device and sync them to the CPU only
-            # every ``LOG_EVERY_STEPS`` steps.  The per-step ``.cpu()`` the old
-            # code did forced a cudaDeviceSynchronize on every step, stalling the
-            # CPU and idling the GPU between steps.  ``last_values`` carries the
-            # previous sync's floats so pkbar still advances every step.
+            # every ``LOG_EVERY_STEPS`` optimizer steps.  The per-step ``.cpu()``
+            # the old code did forced a cudaDeviceSynchronize on every step,
+            # stalling the CPU and idling the GPU between steps.  ``last_values``
+            # carries the previous sync's floats so pkbar still advances every
+            # micro-batch.
             running: dict[str, torch.Tensor] = {}
+            running_steps = 0
+            accum_info: dict[str, torch.Tensor] = {}
+            micro_step = 0
             last_values: list[tuple[str, float]] = []
+
+            self.optimizer.zero_grad(set_to_none=True)
             while not self.must_stop():
                 kbar = pkbar.Kbar(
                     target=len(self.train_loader),
@@ -362,34 +404,59 @@ class TrainingLoop:
                 for i, batch in enumerate(self.train_loader):
                     if self.must_stop():
                         break
-                    self.optimizer.zero_grad(set_to_none=True)
                     loss, loss_info = self.train_step(batch)
                     loss.backward()
-                    self._clip_gradients()
-                    self.optimizer.step()
-                    self._update_ema()
 
-                    self.global_step += 1
                     for key, value in loss_info.items():
-                        running[key] = running.get(key, 0.0) + value.detach()
-                    if self.global_step % LOG_EVERY_STEPS == 0:
-                        last_values = [
-                            (key, value.item() / LOG_EVERY_STEPS)
-                            for key, value in running.items()
-                        ]
-                        for key, mean in last_values:
-                            self.writer.add_scalar(
-                                "Losses/" + key, mean, global_step=self.global_step
+                        val = value.detach()
+                        if val.dtype in (torch.float16, torch.bfloat16):
+                            val = val.float()
+                        accum_info[key] = accum_info.get(key, 0.0) + val
+                    micro_step += 1
+
+                    if micro_step == accum_steps:
+                        if accum_steps > 1:
+                            with torch.no_grad():
+                                for group in self.optimizer.param_groups:
+                                    for p in group["params"]:
+                                        if p.grad is not None:
+                                            p.grad.div_(accum_steps)
+                        self._clip_gradients()
+                        self.optimizer.step()
+                        self._update_ema()
+                        self.optimizer.zero_grad(set_to_none=True)
+
+                        self.global_step += 1
+                        for key, value in accum_info.items():
+                            running[key] = running.get(key, 0.0) + (
+                                value / accum_steps
                             )
-                        running = {}
-                    kbar.update(i, values=last_values)
-                    if self.global_step % 100 == 0:
-                        self.writer.flush()
-                    self.post_train_step()
+                        accum_info = {}
+                        micro_step = 0
+                        running_steps += 1
+
+                        if self.global_step % LOG_EVERY_STEPS == 0:
+                            last_values = [
+                                (key, value.item() / running_steps)
+                                for key, value in running.items()
+                            ]
+                            for key, mean in last_values:
+                                self.writer.add_scalar(
+                                    "Losses/" + key, mean, global_step=self.global_step
+                                )
+                            running = {}
+                            running_steps = 0
+                        kbar.update(i, values=last_values)
+                        if self.global_step % 100 == 0:
+                            self.writer.flush()
+                        self.post_train_step()
+                    else:
+                        kbar.update(i, values=last_values)
                 self.post_train_epoch()
                 self.epoch += 1
                 self.validation()
         finally:
+            self.optimizer.zero_grad(set_to_none=True)
             self.writer.close()
 
     def write_scalar(self, name: str, value: torch.Tensor):
