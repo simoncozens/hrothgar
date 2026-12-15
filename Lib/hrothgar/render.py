@@ -1073,6 +1073,97 @@ def _render_uniform(
     return image, geometry
 
 
+def _add_gaussian_blob(
+    channel: np.ndarray, cx: float, cy: float, sigma: float
+) -> None:
+    """Add a unit-peak Gaussian blob at ``(cx, cy)`` into ``channel`` (in place).
+
+    Peaks are merged with ``maximum`` so overlapping on-curve points stay 1.0
+    rather than stacking above it.
+    """
+    radius = int(math.ceil(3.0 * sigma))
+    x0 = int(math.floor(cx)) - radius
+    x1 = int(math.floor(cx)) + radius + 1
+    y0 = int(math.floor(cy)) - radius
+    y1 = int(math.floor(cy)) + radius + 1
+    h, w = channel.shape
+    cx0 = max(0, x0)
+    cx1 = min(w, x1)
+    cy0 = max(0, y0)
+    cy1 = min(h, y1)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return  # entirely outside the canvas
+    xs = np.arange(cx0, cx1, dtype=np.float32) - cx
+    ys = np.arange(cy0, cy1, dtype=np.float32) - cy
+    g = np.exp(-(xs[None, :] ** 2 + ys[:, None] ** 2) / (2.0 * sigma * sigma))
+    channel[cy0:cy1, cx0:cx1] = np.maximum(channel[cy0:cy1, cx0:cx1], g)
+
+
+def render_on_curve_channel(
+    font,
+    *,
+    gid: int | None = None,
+    codepoint: int | None = None,
+    size: int,
+    axis_position: Sequence[float] | None = None,
+    frame: Frame = UNIFORM_FRAME,
+    blob_sigma: float = 1.0,
+) -> torch.Tensor:
+    """Render a glyph's on-curve points as a Gaussian-blob channel.
+
+    Mirrors :func:`render`'s uniform :class:`Frame` path: every on-curve point of
+    the outline becomes a Gaussian peak in a ``(size, size)`` tensor, positioned
+    by ``frame.units_to_pixels`` so a blob sits exactly on the ink of a matching
+    :func:`render` (the off-curve control points are left out — the on-curve
+    skeleton is the hard part of vectorization, and off-curves are recovered by
+    curve-fitting afterwards).  This is VecFusion's control-point field
+    restricted to the on-curve skeleton.
+
+    Args:
+        font: a :class:`~hrothgar.googlefonts.Font` (exposes ``hb_face`` and
+            ``path``).
+        gid / codepoint: exactly one, as in :func:`render`.
+        size: output square side length.
+        axis_position: optional variable-font design coordinates.
+        frame: the em rectangle.  Must be a :class:`Frame` — the crop-to-ink
+            sentinels have no fixed em rectangle to align against.
+        blob_sigma: Gaussian radius in pixels (the peak falls to ~0 at 3σ).
+
+    Returns:
+        A ``(size, size)`` float32 tensor in ``[0, 1]``: 0 where no on-curve
+        point is nearby, 1.0 at each on-curve point.
+    """
+    if not isinstance(frame, Frame):
+        raise TypeError(
+            "render_on_curve_channel requires a Frame (it must align with a "
+            f"fixed em rectangle), got {frame!r}"
+        )
+    if (gid is None) == (codepoint is None):
+        raise ValueError(
+            "render_on_curve_channel takes exactly one of gid= or codepoint="
+        )
+
+    # Lazy import: pens pulls in kurbopy/pathops, which render.py otherwise
+    # avoids at module load.
+    from hrothgar.pens import OnCurveCollectorPen
+
+    hb_font = hb.Font(font.hb_face)
+    if axis_position:
+        hb_font.set_var_coords_design([float(v) for v in axis_position])
+    if gid is None:
+        gid = hb_font.get_nominal_glyph(codepoint)
+
+    pen = OnCurveCollectorPen()
+    hb_font.draw_glyph_with_pen(gid, pen)
+
+    upem = font.hb_face.upem or 1000
+    channel = np.zeros((size, size), dtype=np.float32)
+    for x, y in pen.points:
+        px, py = frame.units_to_pixels(size, x, y, upem=upem)
+        _add_gaussian_blob(channel, px, py, blob_sigma)
+    return torch.from_numpy(channel)
+
+
 def denormalize_uniform(
     image: np.ndarray,
     geometry: Sequence[float],

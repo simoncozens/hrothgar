@@ -61,6 +61,46 @@ class AddExtremaPen(FilterPen):
             self.current_pt = (localbez.p3.x, localbez.p3.y)
 
 
+class OnCurveCollectorPen:
+    """Collect the on-curve points of an outline (the skeleton).
+
+    Pass it to ``hb.Font.draw_glyph_with_pen``; afterwards :attr:`points` holds
+    every on-curve point in design units, in drawing order.  Off-curve control
+    points (quadratic and cubic) are discarded — the on-curve skeleton is the
+    hard part of vectorization, and the off-curves are recovered cheaply by
+    curve-fitting afterwards.
+
+    HarfBuzz's ``draw_glyph_with_pen`` already resolves the implied on-curve of
+    consecutive TrueType off-curve points, so every ``qCurveTo`` it emits ends in
+    an explicit on-curve point and there are no implicit midpoints to synthesise.
+    """
+
+    def __init__(self) -> None:
+        self.points: list[tuple[float, float]] = []
+
+    def moveTo(self, p0) -> None:
+        self.points.append((float(p0[0]), float(p0[1])))
+
+    def lineTo(self, p1) -> None:
+        self.points.append((float(p1[0]), float(p1[1])))
+
+    def curveTo(self, *points) -> None:
+        # Cubic: the last of the three points is on-curve.
+        p = points[-1]
+        self.points.append((float(p[0]), float(p[1])))
+
+    def qCurveTo(self, *points) -> None:
+        # Quadratic: the last point is on-curve.
+        p = points[-1]
+        self.points.append((float(p[0]), float(p[1])))
+
+    def closePath(self) -> None:
+        pass
+
+    def endPath(self) -> None:
+        pass
+
+
 def get_svg_glyph(
     face: hb.Face, glyph_id: int, location: dict | None = None, remove_overlaps: bool = False
 ) -> list[tuple[str, list[int]]]:
